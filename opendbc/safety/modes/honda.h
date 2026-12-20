@@ -271,17 +271,20 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
   }
 
   // STEER: safety check
-  if (honda_nidec_steer_limits && (msg->addr == 0xE4U)) {
-    int desired_torque = to_signed((msg->data[0] << 8) | msg->data[1], 16);
-    bool steer_req = GET_BIT(msg, 23U);
-    if (steer_torque_cmd_checks(desired_torque, steer_req, HONDA_NIDEC_STEERING_LIMITS)) {
-      tx = false;
-    }
-  } else if ((msg->addr == 0xE4U) || (msg->addr == 0x194U)) {
-    if (!controls_allowed) {
-      bool steer_applied = msg->data[0] | msg->data[1];
-      if (steer_applied) {
+  if ((msg->addr == 0xE4U) || (msg->addr == 0x194U)) {
+    if (honda_nidec_steer_limits && (msg->addr == 0xE4U)) {
+      // modified EPS firmware: torque, rate and driver limits
+      int desired_torque = to_signed((msg->data[0] << 8) | msg->data[1], 16);
+      bool steer_req = GET_BIT(msg, 23U);
+      if (steer_torque_cmd_checks(desired_torque, steer_req, HONDA_NIDEC_STEERING_LIMITS)) {
         tx = false;
+      }
+    } else {
+      if (!controls_allowed) {
+        bool steer_applied = msg->data[0] | msg->data[1];
+        if (steer_applied) {
+          tx = false;
+        }
       }
     }
   }
