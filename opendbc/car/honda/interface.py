@@ -93,9 +93,12 @@ class CarInterface(CarInterfaceBase):
       ret.longitudinalActuatorDelay = 0.25 # s
 
     if candidate == CAR.HONDA_CIVIC:
-      # modified EPS firmware (civic-nidec-eps v3): linear command map over the full safety range and
-      # torque control. Starting torque params are in torque_data/override.toml, refined live by torqued.
-      ret.lateralParams.torqueBP, ret.lateralParams.torqueV = [[0, 3840], [0, 3840]]
+      # modified EPS firmware (civic-nidec-eps v3) with torque control. v3's output is S-shaped in the command and
+      # reaches its 3500 cap at ~980, so a linear map gives ~4x the gain near center and the low-speed servo runs
+      # away after a sharp correction. This map is the inverse of v3's static output curve: openpilot's torque is
+      # ~linear in EPS output. Starting torque params are in torque_data/override.toml, refined live by torqued.
+      ret.lateralParams.torqueBP = [0, 384, 768, 1152, 1536, 1920, 2304, 2688, 3072, 3456, 3840]
+      ret.lateralParams.torqueV = [0, 355, 510, 590, 655, 710, 765, 820, 875, 930, 975]
       CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
 
     elif candidate in (CAR.HONDA_CIVIC_BOSCH, CAR.HONDA_CIVIC_BOSCH_DIESEL):
