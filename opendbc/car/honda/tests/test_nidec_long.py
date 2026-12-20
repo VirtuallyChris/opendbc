@@ -90,6 +90,20 @@ class TestNidecLong:
         assert pcm_gas > 0
         assert brake_cmd is None or brake_cmd[0] == 0
 
+  def test_no_brake_while_the_plan_accelerates(self):
+    # a car far ahead of a modest positive plan: the integral may cut the gas, never brake
+    controller = make_controller()
+    CS = FakeCS()
+    for i in range(600):
+      CC = structs.CarControl.new_message()
+      CC.enabled = CC.longActive = True
+      CC.actuators.accel = 0.3
+      CC.actuators.longControlState = LongCtrlState.pid
+      CS.out.vEgo = CS.out.vEgoRaw = 12.0
+      CS.out.aEgo = 1.6
+      _, _, brake_cmd = controller.update(CC, CS, i, i % 2 == 0)
+      assert brake_cmd is None or brake_cmd[0] == 0, f"braked at frame {i}"
+
   def test_full_controller_engaged_outputs_are_capnp_types(self):
     # actuatorsOutput is a capnp builder: numpy floats from the controller crash card on the first engaged frame
     CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)

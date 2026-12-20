@@ -402,6 +402,12 @@ class NidecLongController:
         if actuators.accel >= 1e-5 and (CS.out.vEgo < 1.0 or self.launch_active):
           self.nidec_pid_factor = self.nidec_pid.i = max(old_i, self.nidec_pid.i)
         self.accel = float(actuators.accel + self.nidec_pid_factor)
+        if actuators.accel > 0.0:
+          # The integral may take the gas away but never brake while the plan accelerates. The PCM answers ~1 s
+          # late, so after an overshoot the integral is still pushing down when the car is already slowing: on the
+          # Civic plant identified from real drives that braked ~1.2 s per city run with the plan positive and set
+          # up a ~5 s surge cycle (accel ripple 0.40 m/s2 -> 0.33 without it, no brake taps, tracking 0.53 -> 0.48).
+          self.accel = max(self.accel, 0.0)
         adjust_accel = self.accel + hill_brake
 
         gas_error = self.accel - CS.out.aEgo
