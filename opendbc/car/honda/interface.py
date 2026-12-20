@@ -88,9 +88,9 @@ class CarInterface(CarInterfaceBase):
       if candidate in HONDA_BOSCH_RADARLESS:
         ret.stopAccel = CarControllerParams.BOSCH_ACCEL_MIN  # stock uses -4.0 m/s^2 once stopped but limited by safety model
     else:
-      # default longitudinal tuning for all hondas
-      ret.longitudinalTuning.kiBP = [0., 5., 35.]
-      ret.longitudinalTuning.kiV = [1.2, 0.8, 0.5]
+      # Nidec: the tracking integral (upstream kiV [1.2, 0.8, 0.5]) runs in the car controller against the
+      # delayed plan (nidec_long.py), so longcontrol stays feedforward-only
+      ret.longitudinalActuatorDelay = 0.25 # s
 
     if candidate == CAR.HONDA_CIVIC:
       # modified EPS firmware (civic-nidec-eps v3): linear command map over the full safety range and

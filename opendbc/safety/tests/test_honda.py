@@ -272,11 +272,14 @@ class TestHondaNidecSafetyBase(HondaBase):
 
   def test_acc_hud_safety_check(self):
     for controls_allowed in [True, False]:
-      self.safety.set_controls_allowed(controls_allowed)
-      for pcm_gas in range(255):
-        for pcm_speed in range(100):
-          send = (controls_allowed and pcm_gas <= self.MAX_GAS) or (pcm_gas == 0 and pcm_speed == 0)
-          self.assertEqual(send, self._tx(self._send_acc_hud_msg(pcm_gas, pcm_speed)))
+      for gas_pressed in [False, True]:
+        self.safety.set_controls_allowed(controls_allowed)
+        self.safety.set_gas_pressed_prev(gas_pressed)
+        for pcm_gas in range(255):
+          for pcm_speed in range(100):
+            # with the driver on the gas while engaged, openpilot may mirror the pedal up to max gas
+            send = (controls_allowed and pcm_gas <= self.MAX_GAS) or (pcm_gas == 0 and pcm_speed == 0)
+            self.assertEqual(send, self._tx(self._send_acc_hud_msg(pcm_gas, pcm_speed)))
 
   def test_fwd_hook(self):
     # normal operation, not forwarding AEB

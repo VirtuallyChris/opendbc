@@ -1,8 +1,9 @@
+import math
 import numpy as np
 from collections import defaultdict
 
 from opendbc.can import CANDefine, CANParser
-from opendbc.car import Bus, create_button_events, structs
+from opendbc.car import Bus, DT_CTRL, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.values import CAR, DBC, STEER_THRESHOLD, HONDA_BOSCH, HONDA_BOSCH_ALT_RADAR, HONDA_BOSCH_CANFD, \
@@ -45,6 +46,15 @@ class CarState(CarStateBase):
     self.cruise_setting = 0
     self.v_cruise_pcm_prev = 0
 
+    # Nidec longitudinal (nidec_long.py): low-speed snap workaround, set by the car controller
+    self.long_active = False
+    self.plan_accel = 0.0
+    self.v_ego_prev = 0.0
+    # applied pedal (GAS_PEDAL_2 or GAS_PEDAL, whichever the car sends) and engine speed
+    self.car_gas = 0.0
+    self.car_gas_available = False
+    self.engine_rpm = 0.0
+
     # When available we use cp.vl["CAR_SPEED"]["ROUGH_CAR_SPEED_2"] to populate vEgoCluster
     # However, on cars without a digital speedometer this is not always present (HRV, FIT, CRV 2016, ILX and RDX)
     self.dash_speed_seen = False
@@ -78,8 +88,19 @@ class CarState(CarStateBase):
     v_wheel = sum([cp.vl["WHEEL_SPEEDS"][f"WHEEL_SPEED_{s}"] for s in ("FL", "FR", "RL", "RR")]) / 4.0 * CV.KPH_TO_MS
     v_weight = float(np.interp(v_wheel, v_weight_bp, v_weight_v))
     ret.vEgoRaw = (1. - v_weight) * cp.vl["ENGINE_DATA"]["XMISSION_SPEED"] * CV.KPH_TO_MS * self.CP.wheelSpeedFactor + v_weight * v_wheel
-    ret.vEgo, ret.aEgo = self.update_speed_kf(ret.vEgoRaw)
-    ret.standstill = cp.vl["ENGINE_DATA"]["XMISSION_SPEED"] < 1e-5
+    if self.CP.carFingerprint in HONDA_BOSCH:
+      ret.vEgo, ret.aEgo = self.update_speed_kf(ret.vEgoRaw)
+      ret.standstill = cp.vl["ENGINE_DATA"]["XMISSION_SPEED"] < 1e-5
+    else:
+      # Nidec openpilot long: the wheel speeds snap to zero below ~0.3 m/s with the car still rolling. While
+      # braking toward a stop, carry the speed down along the plan instead (long_active/plan_accel are set
+      # by the car controller, see nidec_long.py)
+      if ret.vEgoRaw < 1e-5 and self.plan_accel < 1e-3 and self.long_active:
+        self.v_ego_prev = max(self.v_ego_prev + self.plan_accel * DT_CTRL, 0.0)
+      else:
+        self.v_ego_prev = ret.vEgoRaw
+      ret.vEgo, ret.aEgo = self.update_speed_kf(self.v_ego_prev)
+      ret.standstill = self.v_ego_prev < 1e-5
 
     # doorOpen is true if we can find any door open, but signal locations vary, and we may only see the driver's door
     # TODO: Test the eight Nidec cars without SCM signals for driver's door state, may be able to consolidate further
@@ -205,6 +226,15 @@ class CarState(CarStateBase):
       ret.stockFcw = cp_cam.vl["BRAKE_COMMAND"]["FCW"] != 0
       self.acc_hud = cp_cam.vl["ACC_HUD"]
       self.stock_brake = cp_cam.vl["BRAKE_COMMAND"]
+      self.engine_rpm = max(cp.vl["ENGINE_DATA"]["ENGINE_RPM"], cp.vl["POWERTRAIN_DATA"]["ENGINE_RPM"])
+      for msg in ("GAS_PEDAL_2", "GAS_PEDAL"):
+        state = cp.message_states.get(cp.dbc.name_to_msg[msg].address) if msg in cp.dbc.name_to_msg else None
+        if state is not None and len(state.timestamps) > 0:
+          self.car_gas = cp.vl[msg]["CAR_GAS"]
+          self.car_gas_available = True
+          break
+      else:
+        self.car_gas_available = False
     if self.CP.carFingerprint in HONDA_BOSCH_RADARLESS:
       self.lkas_hud = cp_cam.vl["LKAS_HUD"]
 
@@ -223,7 +253,11 @@ class CarState(CarStateBase):
 
   def get_can_parsers(self, CP):
     parsers = {
-      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).pt),
+      # Nidec: the applied pedal is on GAS_PEDAL_2 or GAS_PEDAL depending on the car; NaN frequency so a
+      # missing one doesn't count against canValid
+      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt],
+                        [] if CP.carFingerprint in HONDA_BOSCH else [("GAS_PEDAL_2", math.nan), ("GAS_PEDAL", math.nan)],
+                        CanBus(CP).pt),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).camera),
     }
     if CP.enableBsm:

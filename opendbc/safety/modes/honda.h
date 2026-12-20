@@ -226,7 +226,10 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
     bool violation = false;
     violation |= longitudinal_speed_checks(pcm_speed, HONDA_NIDEC_LONG_LIMITS);
     violation |= longitudinal_gas_checks(pcm_gas, HONDA_NIDEC_LONG_LIMITS);
-    if (violation) {
+    // driver gas override while engaged: openpilot mirrors the driver's applied pedal on PCM_GAS (stock does
+    // the same), so the PCM's pedal tracker doesn't unwind before the driver lets go. Still capped at max_gas.
+    bool gas_override_mirror = controls_allowed && gas_pressed_prev && (pcm_gas <= HONDA_NIDEC_LONG_LIMITS.max_gas);
+    if (violation && !gas_override_mirror) {
       tx = false;
     }
   }
