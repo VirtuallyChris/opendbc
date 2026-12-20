@@ -98,6 +98,15 @@ NIDEC_AEGO_FILTER_ALPHA = 0.05
 # 2 s at 100 Hz: gas-channel recovery window after the wire comes out of a dead state
 GAS_RECOVERY_TICKS = 200
 
+# Gas-side plan lookahead. The PCM answers PCM_SPEED/PCM_GAS ~1 s late (Civic: 1.0-1.4 s from real drives), while
+# actuators.accel is the plan only CP.longitudinalActuatorDelay ahead (sized for the brake, which answers in 0.24 s).
+# The gas side adds the planned change between those two times, from longitudinalPlan.accels, so the servo is asked
+# now for what the plan wants when it answers. Bounded, and zero without a live plan.
+# longitudinalPlan.accels time grid: ModelConstants.T_IDXS[:CONTROL_N]
+PLAN_T_IDXS = [10.0 * (i / 32) ** 2 for i in range(17)]
+NIDEC_GAS_LOOKAHEAD_S = 0.9
+NIDEC_GAS_LOOKAHEAD_MAX = 1.0  # m/s2
+
 DEFAULTS = {
   "average_factor": 0.5,   # PCM one-pole smoothing of PCM_GAS, as modeled by the feedforward
   "car_gas_scale": 0.3,    # applied pedal (CAR_GAS) per PCM_GAS
@@ -261,6 +270,8 @@ class NidecLongController:
     self.plan_accel = 0.0
     self.plan_accel_rising = False
     self.plan_accel_negative = False
+    self.plan_accels = None
+    self.gas_lookahead = 0.0
 
     # extra accel on top of the plan from the tracking error (k_i moved here from longitudinalTuning)
     self.nidec_pid = PIDController(k_p=([0,], [0,]),
@@ -366,10 +377,34 @@ class NidecLongController:
       "speed_alpha": dict(self.speed_alphas),
     }
 
+  def _update_plan(self):
+    if self.plan_sm is None:
+      return
+    self.plan_sm.update(0)
+    if not self.plan_sm.alive['longitudinalPlan']:
+      self.plan_accel_rising = False
+      self.plan_accels = None
+    elif self.plan_sm.updated['longitudinalPlan']:
+      accels = list(self.plan_sm['longitudinalPlan'].accels)
+      plan_accel = float(accels[0]) if len(accels) else 0.0
+      self.plan_accel_rising = plan_accel > self.plan_accel
+      self.plan_accel_negative = plan_accel < -1e-5
+      self.plan_accel = plan_accel
+      self.plan_accels = accels if len(accels) == len(PLAN_T_IDXS) else None
+
+  def _gas_lookahead(self):
+    if self.plan_accels is None:
+      return 0.0
+    now = np.interp(self.CP.longitudinalActuatorDelay, PLAN_T_IDXS, self.plan_accels)
+    ahead = np.interp(NIDEC_GAS_LOOKAHEAD_S, PLAN_T_IDXS, self.plan_accels)
+    return float(np.clip(ahead - now, -NIDEC_GAS_LOOKAHEAD_MAX, NIDEC_GAS_LOOKAHEAD_MAX))
+
   def update(self, CC, CS, frame, send_brake):
     """One 100 Hz step. Returns (pcm_speed, pcm_gas, brake_cmd); brake_cmd is (apply_brake, pump_on,
     pcm_override) on brake frames (send_brake), else None."""
     actuators = CC.actuators
+    self._update_plan()
+    self.gas_lookahead = self._gas_lookahead() if CC.longActive else 0.0
 
     if len(CC.orientationNED) == 3:
       self.pitch = CC.orientationNED[1]
@@ -486,9 +521,9 @@ class NidecLongController:
         else:
           speed_lead = self.dv_break
       else:
-        speed_lead = nidec_speed_lead_mps(sf_eff, float(self.accel), alpha_eff)
+        speed_lead = nidec_speed_lead_mps(sf_eff, float(self.accel) + self.gas_lookahead, alpha_eff)
       pcm_speed = float(np.clip(CS.out.vEgo + speed_lead, 0.0, 100.0))
-      gas_accel = adjust_accel + wind_brake_ms2 * self.windfactor
+      gas_accel = adjust_accel + self.gas_lookahead + wind_brake_ms2 * self.windfactor
       gf_eff = sum(w * self.gas_factors[band] for band, w in gas_w.items())
       ga_eff = sum(w * self.gas_alphas[band] for band, w in gas_w.items())
       pcm_accel = int(np.clip((ga_eff + gas_accel * gf_eff / 1.44) / max_accel, 0.0, 1.0) * self.params.NIDEC_GAS_MAX)
@@ -622,7 +657,7 @@ class NidecLongController:
     """PCM_GAS smoothing and pedal-scale learners, the speed-channel ceiling, and the speed factor/alpha."""
     # the delay line and filter run every frame: the frame the servo answers now must be on record
     accel_lag, gas_pinned, lag_learn_ok = self.speed_cmd_hist[0]
-    self.speed_cmd_hist.append((float(self.accel), self.new_accel >= self.params.NIDEC_GAS_MAX,
+    self.speed_cmd_hist.append((float(self.accel) + self.gas_lookahead, self.new_accel >= self.params.NIDEC_GAS_MAX,
                                 (not CS.out.gasPressed) and (self.apply_brake_last == 0) and CC.longActive and
                                 (not self.launch_active) and (self.gas_recovery_ticks == 0)))
     self.a_ego_filt += NIDEC_AEGO_FILTER_ALPHA * (CS.out.aEgo - self.a_ego_filt)
@@ -766,16 +801,6 @@ class NidecLongController:
         self.gas_alphas_nomaxspeed[band] = min(self.gas_alphas_nomaxspeed[band], self.gas_alphas[band])
 
     # release gas boost: full gas while the planner is already rising out of a brake event
-    if self.plan_sm is not None:
-      self.plan_sm.update(0)
-      if not self.plan_sm.alive['longitudinalPlan']:
-        self.plan_accel_rising = False
-      elif self.plan_sm.updated['longitudinalPlan']:
-        accels = self.plan_sm['longitudinalPlan'].accels
-        plan_accel = float(accels[0]) if len(accels) else 0.0
-        self.plan_accel_rising = plan_accel > self.plan_accel
-        self.plan_accel_negative = plan_accel < -1e-5
-        self.plan_accel = plan_accel
     if nidec_plan_boost_trigger(self.plan_accel, self.plan_accel_rising, apply_brake, CS.out.standstill):
       self.nidec_gas_boost = True
     if (not CC.longActive) or ((CS.out.aEgo >= actuators.accel) and (apply_brake == 0)) or \

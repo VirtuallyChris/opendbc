@@ -104,6 +104,40 @@ class TestNidecLong:
       _, _, brake_cmd = controller.update(CC, CS, i, i % 2 == 0)
       assert brake_cmd is None or brake_cmd[0] == 0, f"braked at frame {i}"
 
+  def test_gas_leads_a_rising_plan(self):
+    class PlanSM:
+      def __init__(self, accels):
+        self.alive, self.updated = {'longitudinalPlan': True}, {'longitudinalPlan': True}
+        self.msg = type("P", (), {"accels": accels})()
+
+      def update(self, timeout=0):
+        pass
+
+      def __getitem__(self, k):
+        return self.msg
+
+    def gas_after(plan_sm):
+      controller = make_controller()
+      controller.plan_sm = plan_sm
+      CS = FakeCS()
+      for i in range(300):
+        CC = structs.CarControl.new_message()
+        CC.enabled = CC.longActive = True
+        CC.actuators.accel = 0.3
+        CC.actuators.longControlState = LongCtrlState.pid
+        CS.out.vEgo = CS.out.vEgoRaw = 15.0
+        CS.out.aEgo = 0.3
+        pcm_speed, pcm_gas, _ = controller.update(CC, CS, i, i % 2 == 0)
+      return pcm_speed, pcm_gas, controller.gas_lookahead
+
+    T = [10.0 * (k / 32) ** 2 for k in range(17)]
+    flat = gas_after(PlanSM([0.3] * 17))
+    rising = gas_after(PlanSM([0.3 + 0.8 * t for t in T]))
+    assert flat[2] == 0.0
+    assert 0.4 < rising[2] <= 1.0  # planned change from the actuator delay to the lookahead time
+    assert rising[0] > flat[0] and rising[1] > flat[1]
+    assert gas_after(None)[2] == 0.0  # no plan: no lookahead
+
   def test_full_controller_engaged_outputs_are_capnp_types(self):
     # actuatorsOutput is a capnp builder: numpy floats from the controller crash card on the first engaged frame
     CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
