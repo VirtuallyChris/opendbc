@@ -17,6 +17,10 @@
 #define HONDA_ALT_BRAKE_ADDR_CHECK(pt_bus)                                                                                              \
   {.msg = {{0x1BE, (pt_bus), 3, 50U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* BRAKE_MODULE */  \
 
+// Driver torque is required for steering limits on Nidec with modified EPS firmware
+#define HONDA_NIDEC_STEER_STATUS_RX_CHECK                                                                                               \
+  {.msg = {{0x18F, 0, 7, 100U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* STEER_STATUS */  \
+
 enum {
   HONDA_BTN_NONE = 0,
   HONDA_BTN_MAIN = 1,
@@ -32,6 +36,7 @@ static bool honda_fwd_brake = false;
 static bool honda_bosch_long = false;
 static bool honda_bosch_radarless = false;
 static bool honda_bosch_canfd = false;
+static bool honda_nidec_steer_limits = false;  // torque, rate and driver limits for modified EPS firmware
 typedef enum {HONDA_NIDEC, HONDA_BOSCH} HondaHw;
 static HondaHw honda_hw = HONDA_NIDEC;
 
@@ -74,6 +79,18 @@ static void honda_rx_hook(const CANPacket_t *msg) {
   // sample speed
   if (msg->addr == 0x158U) {
     vehicle_moving = msg->data[0] | msg->data[1];
+
+    if (honda_nidec_steer_limits && (msg->bus == pt_bus)) {
+      // XMISSION_SPEED, 0.01 kph
+      float speed = ((msg->data[0] << 8) | msg->data[1]) * 0.01 / 3.6;
+      UPDATE_VEHICLE_SPEED(speed);
+    }
+  }
+
+  // sample driver torque, same sign convention as STEER_TORQUE (positive right)
+  if (honda_nidec_steer_limits && (msg->addr == 0x18FU) && (msg->bus == pt_bus)) {
+    int torque_driver_new = to_signed((msg->data[0] << 8) | msg->data[1], 16);
+    update_sample(&torque_driver, torque_driver_new);
   }
 
   // check ACC main state
@@ -179,6 +196,23 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
     .inactive_speed = 0,
   };
 
+  // Nidec with modified EPS firmware, which removes the stock EPS torque and filter limits.
+  // Must match NidecSteerLimits in opendbc/car/honda/values.py
+  const TorqueSteeringLimits HONDA_NIDEC_STEERING_LIMITS = {
+    .max_torque = 3840,
+    .dynamic_max_torque = true,
+    .max_torque_lookup = {
+      {0., 11., 20.},           // m/s
+      {3840., 3840., 2560.},
+    },
+    .max_rate_up = 140,         // per 10ms frame
+    .max_rate_down = 140,
+    .max_rt_delta = 3780,       // 27 frames per 250ms interval at max rate
+    .driver_torque_allowance = 400,
+    .driver_torque_multiplier = 5,
+    .type = TorqueDriverLimited,
+  };
+
   bool tx = true;
 
   unsigned int bus_pt = honda_get_pt_bus();
@@ -237,7 +271,13 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
   }
 
   // STEER: safety check
-  if ((msg->addr == 0xE4U) || (msg->addr == 0x194U)) {
+  if (honda_nidec_steer_limits && (msg->addr == 0xE4U)) {
+    int desired_torque = to_signed((msg->data[0] << 8) | msg->data[1], 16);
+    bool steer_req = GET_BIT(msg, 23U);
+    if (steer_torque_cmd_checks(desired_torque, steer_req, HONDA_NIDEC_STEERING_LIMITS)) {
+      tx = false;
+    }
+  } else if ((msg->addr == 0xE4U) || (msg->addr == 0x194U)) {
     if (!controls_allowed) {
       bool steer_applied = msg->data[0] | msg->data[1];
       if (steer_applied) {
@@ -280,6 +320,7 @@ static safety_config honda_nidec_init(uint16_t param) {
                                      {0x30C, 0, 8, .check_relay = true}, {0x33D, 0, 5, .check_relay = true}};
 
   const uint16_t HONDA_PARAM_NIDEC_ALT = 4;
+  const uint16_t HONDA_PARAM_NIDEC_STEER_LIMITS = 32;
 
   honda_hw = HONDA_NIDEC;
   honda_brake = 0;
@@ -293,6 +334,7 @@ static safety_config honda_nidec_init(uint16_t param) {
   safety_config ret;
 
   bool enable_nidec_alt = GET_FLAG(param, HONDA_PARAM_NIDEC_ALT);
+  honda_nidec_steer_limits = GET_FLAG(param, HONDA_PARAM_NIDEC_STEER_LIMITS);
 
   if (enable_nidec_alt) {
     // For Nidecs with main on signal on an alternate msg (missing 0x326)
@@ -302,6 +344,14 @@ static safety_config honda_nidec_init(uint16_t param) {
     };
 
     SET_RX_CHECKS(honda_nidec_alt_rx_checks, ret);
+  } else if (honda_nidec_steer_limits) {
+    static RxCheck honda_nidec_steer_limits_rx_checks[] = {
+      HONDA_COMMON_RX_CHECKS(0)
+      {.msg = {{0x1FA, 2, 8, 50U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // BRAKE_COMMAND
+      HONDA_NIDEC_STEER_STATUS_RX_CHECK
+    };
+
+    SET_RX_CHECKS(honda_nidec_steer_limits_rx_checks, ret);
   } else {
     // Nidec includes BRAKE_COMMAND
     static RxCheck honda_nidec_common_rx_checks[] = {
@@ -359,6 +409,7 @@ static safety_config honda_bosch_init(uint16_t param) {
   };
 
   honda_hw = HONDA_BOSCH;
+  honda_nidec_steer_limits = false;
   honda_brake_switch_prev = false;
   honda_bosch_radarless = GET_FLAG(param, HONDA_PARAM_RADARLESS);
   honda_bosch_canfd = GET_FLAG(param, HONDA_PARAM_BOSCH_CANFD);

@@ -4,8 +4,10 @@ from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, rate_limit, make_tester_present_msg, structs
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.values import CAR, CruiseButtons, HONDA_BOSCH, HONDA_BOSCH_CANFD, HONDA_BOSCH_RADARLESS, \
-                                     HONDA_BOSCH_TJA_CONTROL, HONDA_NIDEC_ALT_PCM_ACCEL, CarControllerParams
+                                     HONDA_BOSCH_TJA_CONTROL, HONDA_NIDEC_ALT_PCM_ACCEL, CarControllerParams, \
+                                     HondaSafetyFlags, NidecSteerLimits
 from opendbc.car.interfaces import CarControllerBase
+from opendbc.car.lateral import apply_driver_steer_torque_limits
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -95,6 +97,8 @@ class CarController(CarControllerBase):
     self.params = CarControllerParams(CP)
     self.CAN = hondacan.CanBus(CP)
     self.tja_control = CP.carFingerprint in HONDA_BOSCH_TJA_CONTROL
+    self.nidec_steer_limits = bool(CP.safetyConfigs[-1].safetyParam & HondaSafetyFlags.NIDEC_STEER_LIMITS)
+    self.apply_torque_last = 0
 
     self.braking = False
     self.brake_steady = 0.
@@ -142,6 +146,16 @@ class CarController(CarControllerBase):
     # steer torque is converted back to CAN reference (positive when steering right)
     apply_torque = int(np.interp(-limited_torque * self.params.STEER_MAX,
                                  self.params.STEER_LOOKUP_BP, self.params.STEER_LOOKUP_V))
+
+    # mirror the safety limits for modified EPS firmware, so commands are never blocked
+    if self.nidec_steer_limits:
+      steer_max = round(float(np.interp(CS.out.vEgo, *NidecSteerLimits.STEER_MAX_LOOKUP)))
+      # driver torque in CAN reference (positive when steering right)
+      apply_torque = apply_driver_steer_torque_limits(apply_torque, self.apply_torque_last, -CS.out.steeringTorque,
+                                                      NidecSteerLimits, steer_max)
+    if not CC.latActive:
+      apply_torque = 0
+    self.apply_torque_last = apply_torque
 
     # Send CAN commands
     can_sends = []

@@ -50,12 +50,25 @@ class CarControllerParams:
     self.STEER_LOOKUP_V = [v * -1 for v in CP.lateralParams.torqueV][1:][::-1] + list(CP.lateralParams.torqueV)
 
 
+class NidecSteerLimits:
+  # Nidec with modified EPS firmware, in CAN units at 100 Hz.
+  # Must match HONDA_NIDEC_STEERING_LIMITS in opendbc/safety/modes/honda.h
+  STEER_MAX = 3840
+  STEER_MAX_LOOKUP = ([0., 11., 20.], [3840, 3840, 2560])  # m/s
+  STEER_DELTA_UP = 140
+  STEER_DELTA_DOWN = 140
+  STEER_DRIVER_ALLOWANCE = 400
+  STEER_DRIVER_MULTIPLIER = 5
+  STEER_DRIVER_FACTOR = 1
+
+
 class HondaSafetyFlags(IntFlag):
   ALT_BRAKE = 1
   BOSCH_LONG = 2
   NIDEC_ALT = 4
   RADARLESS = 8
   BOSCH_CANFD = 16
+  NIDEC_STEER_LIMITS = 32
 
 
 class HondaFlags(IntFlag):

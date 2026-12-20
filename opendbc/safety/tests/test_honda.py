@@ -338,6 +338,45 @@ class TestHondaNidecPcmSafety(HondaPcmEnableBase, TestHondaNidecSafetyBase):
     pass
 
 
+class TestHondaNidecSteerLimitsSafety(TestHondaNidecPcmSafety, common.DriverTorqueSteeringSafetyTest):
+  """
+    Covers the Honda Nidec safety mode with steering limits for modified EPS firmware
+  """
+  MAX_TORQUE_LOOKUP = [0, 11, 20], [3840, 3840, 2560]
+  DYNAMIC_MAX_TORQUE = True
+  MAX_RATE_UP = 140
+  MAX_RATE_DOWN = 140
+  MAX_RT_DELTA = 3780
+
+  DRIVER_TORQUE_ALLOWANCE = 400
+  DRIVER_TORQUE_FACTOR = 5
+
+  cnt_steer_status = 0
+
+  def setUp(self):
+    self.packer = CANPackerSafety("honda_civic_touring_2016_can_generated")
+    self.safety = libsafety_py.libsafety
+    self.safety.set_safety_hooks(CarParams.SafetyModel.hondaNidec, HondaSafetyFlags.NIDEC_STEER_LIMITS)
+    self.safety.init_tests()
+
+  def _speed_msg(self, speed):
+    # torque steering tests use m/s, XMISSION_SPEED is kph
+    return super()._speed_msg(speed * 3.6)
+
+  def _torque_cmd_msg(self, torque, steer_req=1):
+    values = {"STEER_TORQUE": torque, "STEER_TORQUE_REQUEST": steer_req}
+    return self.packer.make_can_msg_safety("STEERING_CONTROL", self.STEER_BUS, values)
+
+  def _torque_driver_msg(self, torque):
+    # STEER_TORQUE_SENSOR has a factor of -1, safety uses the raw value
+    values = {"STEER_TORQUE_SENSOR": -torque, "COUNTER": self.cnt_steer_status % 4}
+    self.__class__.cnt_steer_status += 1
+    return self.packer.make_can_msg_safety("STEER_STATUS", self.PT_BUS, values)
+
+  def test_steer_safety_check(self):
+    common.DriverTorqueSteeringSafetyTest.test_steer_safety_check(self)
+
+
 class TestHondaNidecPcmAltSafety(TestHondaNidecPcmSafety):
   """
     Covers the Honda Nidec safety mode with alt SCM messages
