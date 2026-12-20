@@ -25,6 +25,7 @@ import numpy as np
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, DT_CTRL, rate_limit, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.common.pid import PIDController
+from opendbc.car.honda.values import CAR
 from opendbc.car.honda.nidec_long_helpers import DelayLine, NIDEC_BRAKE_ACCEL_SCALE, NIDEC_BRAKE_BANDS, NidecAccelValid, \
                                                 NidecBrakeCoast, NidecBrakeGain, nidec_band_weights as band_weights, \
                                                 nidec_brake_coast_error, nidec_brake_floor, nidec_brake_gain_error, \
@@ -60,6 +61,9 @@ NIDEC_GAS_BANDS = (
   ("30", 30.0 * CV.MPH_TO_MS),
   ("high", 16.0),
 )
+# 55/75 mph nodes added to the upstream speed bands: the Civic's speed servo keeps weakening past 16 m/s (dv gain
+# 0.19 at 14-22 m/s, 0.13 at 22-40), which a single edge node at 16 m/s can't follow. On other cars they seed from
+# the 16 m/s node, so nothing changes until they learn.
 NIDEC_SPEED_BANDS = (
   ("05", 5.0 * CV.MPH_TO_MS),
   ("15", 15.0 * CV.MPH_TO_MS),
@@ -67,6 +71,8 @@ NIDEC_SPEED_BANDS = (
   ("25", 25.0 * CV.MPH_TO_MS),
   ("35", 35.0 * CV.MPH_TO_MS),
   ("high", 16.0),
+  ("55", 55.0 * CV.MPH_TO_MS),
+  ("75", 75.0 * CV.MPH_TO_MS),
 )
 
 # Speed-channel learner backstops: plant-plausibility bounds, not tuning. The speed factor is m/s of
@@ -85,7 +91,7 @@ NIDEC_SAT_ACCEL_MIN = 0.3
 # with a 2.8 m/s lead); beyond DV_SAT_MAX surplus lead provably does nothing and is bled
 NIDEC_DV_SAT_MIN = 2.5
 NIDEC_DV_SAT_MAX = 10.0
-# the speed-channel learners compare aEgo with the command the servo is answering now, sent ~0.9 s ago
+# the speed-channel learners compare aEgo with the command the servo is answering now, sent ~0.9 s ago (MDX)
 NIDEC_SERVO_LAG_FRAMES = 90
 # one-pole filter on aEgo for the ceiling gates, ~0.2 s
 NIDEC_AEGO_FILTER_ALPHA = 0.05
@@ -105,6 +111,52 @@ DEFAULTS = {
 }
 # below ~100 the PCM treats PCM_GAS as no torque (route 250: gas 1-99 gave the same +0.02 m/s2 as 0)
 LAUNCH_GAS_MIN = 100.0
+
+
+def _max_accel(v):
+  # CarControllerParams.NIDEC_MAX_ACCEL_BP/V, which normalizes the gas target
+  return float(np.interp(v, [0.0, 4.0, 10., 20.], [0.5, 2.4, 1.4, 0.6]))
+
+
+# Per-car starting points for the learners, measured from public commaCarSegments drives of the car with upstream
+# openpilot longitudinal (PCM_SPEED/PCM_GAS/COMPUTER_BRAKE from the panda tx echo vs the car's response). Without them
+# every car starts from the MDX-derived defaults above and spends its first drives learning toward its own values.
+#
+# HONDA_CIVIC (2016-18, Nidec), 18 segments / 14 min engaged from 13 cars:
+#   speed servo: dead time + lag ~1.1 s; dv gain 0.33 (m/s2)/(m/s) to 11 m/s, 0.19 at 18, 0.13 at 30. Speed factor
+#     (lead per m/s2) is its inverse. (The learners' 0.9 s lag was kept: 1.1 s made no difference in the sim.)
+#   PCM_GAS: with a positive lead, gas 1-50 gave +0.06 m/s2, 50-100 +0.29, 100+ +0.5; about 45% of upstream's engaged
+#     gas frames sat under 50. Seeded so the wire is ~25 + 90 * accel: gas alpha carries the 25, gas factor the slope
+#     (both through the 1/1.44/NIDEC_MAX_ACCEL_V normalization of the gas target).
+#   coast decel (no gas, no brake): 0.29 m/s2 at 5-10 m/s, 0.37 at 10-15, 0.21 at 15-20, 0.09 at 20-30, 0.06 above.
+#   brake: 0.24 s to answer; delivered per nominal m/s2 1.19 below 5 m/s, 0.99 at 5-10, 0.91 at 10-15, 0.75 at
+#     15-20, 0.55 above 30. Brake gain factor = 1 / effectiveness - 1 (gain never below 1).
+def _civic_coast(v):
+  return float(np.interp(v, [0.0, 2.0, 7.5, 12.5, 17.5, 25.0, 35.0], [0.0, 0.1, 0.29, 0.37, 0.21, 0.09, 0.06]))
+
+
+def _civic_brake_eff(v):
+  return float(np.interp(v, [2.5, 7.5, 12.5, 17.5, 25.0, 32.5], [1.19, 0.99, 0.91, 0.75, 0.90, 0.55]))
+
+
+def _civic_servo_gain(v):
+  return float(np.interp(v, [5.0, 11.0, 18.0, 30.0], [0.33, 0.33, 0.19, 0.13]))
+
+
+NIDEC_CAR_SEEDS = {
+  CAR.HONDA_CIVIC: {
+    # city bands only: seeding the highway bands from the weak highway gain (factor ~7.7) tracked worse after learning
+    # than starting them at the default (sim on the identified plant), so they learn from 4.0
+    "speed_factor": lambda v: float(np.clip(1.0 / _civic_servo_gain(v), NIDEC_SPEED_FACTOR_MIN, NIDEC_SPEED_FACTOR_MAX))
+                              if v <= 16.0 else NIDEC_SPEED_FACTOR_DEFAULT,
+    # never below the default: the data only shows upstream's gas too low at city speeds; at highway speed the
+    # NIDEC_MAX_ACCEL_V normalization already puts it near the rail
+    "gas_factor": lambda v: max(90.0 * 1.44 * _max_accel(v) / 198.0, 1.0),
+    "gas_alpha": lambda v: 25.0 * _max_accel(v) / 198.0,
+    "brake_gain": lambda v: max(1.0 / _civic_brake_eff(v) - 1.0, 0.0),
+    "brake_coast": _civic_coast,
+  },
+}
 
 
 def compute_brake_nidec(accel, speed, creep_factor):
@@ -189,6 +241,7 @@ class NidecLongController:
     self.params = params
     self.store = LearnedStore()
     get = self.store.get
+    seeds = NIDEC_CAR_SEEDS.get(CP.carFingerprint, {})
 
     self.braking = False
     self.brake_steady = 0.
@@ -229,10 +282,10 @@ class NidecLongController:
     self.windfactor_before_gasmax = self.windfactor_before_brake = self.windfactor
 
     # speed-banded brake gain and coast decel; coast nodes seed from the wind term at their speed
-    self.brake_gain = NidecBrakeGain(self.store.get_bands("brake_gain", NIDEC_BRAKE_BANDS,
-                                                          lambda band, speed: DEFAULTS["brake_gain_seed"]))
-    self.brake_coast = NidecBrakeCoast(self.store.get_bands("brake_coast", NIDEC_BRAKE_BANDS,
-                                                            lambda band, speed: self.wind_brake(speed) * NIDEC_BRAKE_ACCEL_SCALE))
+    brake_gain_seed = seeds.get("brake_gain", lambda v: DEFAULTS["brake_gain_seed"])
+    brake_coast_seed = seeds.get("brake_coast", lambda v: self.wind_brake(v) * NIDEC_BRAKE_ACCEL_SCALE)
+    self.brake_gain = NidecBrakeGain(self.store.get_bands("brake_gain", NIDEC_BRAKE_BANDS, lambda band, speed: brake_gain_seed(speed)))
+    self.brake_coast = NidecBrakeCoast(self.store.get_bands("brake_coast", NIDEC_BRAKE_BANDS, lambda band, speed: brake_coast_seed(speed)))
     self.brake_pid_factor = 0.0
     self.gas_off_time = 0.0  # s the gas wire has been at zero, counted at the 50 Hz brake send
     self.accel_valid = NidecAccelValid(DT_CTRL)
@@ -248,12 +301,15 @@ class NidecLongController:
     # to its hat weight. One scalar per channel equilibrates on highway frames and leaves the low-speed
     # target wrong (the gas target is normalized by NIDEC_MAX_ACCEL_V, ~2x too steep for the MDX, and the
     # speed servo's gain is lower below ~30 mph).
-    self.gas_factors = self.store.get_bands("gas_factor", NIDEC_GAS_BANDS, lambda band, speed: 1.0)
-    self.gas_alphas = self.store.get_bands("gas_alpha", NIDEC_GAS_BANDS, lambda band, speed: 0.0)
+    gas_factor_seed = seeds.get("gas_factor", lambda v: 1.0)
+    gas_alpha_seed = seeds.get("gas_alpha", lambda v: 0.0)
+    self.gas_factors = self.store.get_bands("gas_factor", NIDEC_GAS_BANDS, lambda band, speed: gas_factor_seed(speed))
+    self.gas_alphas = self.store.get_bands("gas_alpha", NIDEC_GAS_BANDS, lambda band, speed: gas_alpha_seed(speed))
     self.gas_factors_before_gasmax = dict(self.gas_factors)
     self.gas_factors_nomaxspeed = dict(self.gas_factors)
     self.gas_alphas_nomaxspeed = dict(self.gas_alphas)
-    self.speed_factors = self.store.get_bands("speed_factor", NIDEC_SPEED_BANDS, lambda band, speed: NIDEC_SPEED_FACTOR_DEFAULT)
+    speed_factor_seed = seeds.get("speed_factor", lambda v: NIDEC_SPEED_FACTOR_DEFAULT)
+    self.speed_factors = self.store.get_bands("speed_factor", NIDEC_SPEED_BANDS, lambda band, speed: speed_factor_seed(speed))
     self.speed_alphas = self.store.get_bands("speed_alpha", NIDEC_SPEED_BANDS, lambda band, speed: 0.0)
 
     self.sat_accel = get("sat_accel", DEFAULTS["sat_accel"])
