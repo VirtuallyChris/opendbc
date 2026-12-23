@@ -27,7 +27,8 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.common.pid import PIDController
 from opendbc.car.honda.values import CAR
 from opendbc.car.honda.nidec_long_helpers import DelayLine, NIDEC_BRAKE_ACCEL_SCALE, NIDEC_BRAKE_BANDS, NidecAccelValid, \
-                                                NidecBrakeCoast, NidecBrakeGain, nidec_band_weights as band_weights, \
+                                                NIDEC_LAUNCH_GAS_FULL_ACCEL, NidecBrakeCoast, NidecBrakeGain, \
+                                                nidec_band_weights as band_weights, \
                                                 nidec_brake_coast_error, nidec_brake_floor, nidec_brake_gain_error, \
                                                 nidec_brake_guard, nidec_brake_low_speed, nidec_brake_no_release, \
                                                 nidec_brake_scale, nidec_launch_gas, nidec_launch_lead, \
@@ -40,9 +41,12 @@ try:
 except ImportError:
   Params = None
 try:
-  import openpilot.cereal.messaging as messaging
+  import cereal.messaging as messaging
 except ImportError:
-  messaging = None
+  try:
+    import openpilot.cereal.messaging as messaging  # newer openpilot trees
+  except ImportError:
+    messaging = None
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 
@@ -826,8 +830,9 @@ class NidecLongController:
        (apply_brake > self.apply_brake_last) or self.plan_accel_negative:
       self.nidec_gas_boost = False
     # upstream mdx-pedaltest puts the boost on the wire while the brake is still on; here the no gas with
-    # brake guard wins, so the boost starts the frame the brake is released
-    if self.nidec_gas_boost and apply_brake == 0:
+    # brake guard wins, so the boost starts the frame the brake is released. Only for launches that want full
+    # gas anyway: on a gentle one (stop-and-go) it overshoots the plan and the brake comes back on, over and over
+    if self.nidec_gas_boost and apply_brake == 0 and self.accel + self.gas_lookahead >= NIDEC_LAUNCH_GAS_FULL_ACCEL:
       self.new_accel = self.params.NIDEC_GAS_MAX
       if pcm_speed > 0:
         pcm_speed = 100.0

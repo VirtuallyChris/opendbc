@@ -138,6 +138,30 @@ class TestNidecLong:
     assert rising[0] > flat[0] and rising[1] > flat[1]
     assert gas_after(None)[2] == 0.0  # no plan: no lookahead
 
+  def test_release_boost_only_on_hard_launches(self):
+    def gas_after_release(accel):
+      controller = make_controller()
+      controller.plan_sm = None  # the plan is set by hand below
+      CS = FakeCS()
+      CS.out.vEgo = CS.out.vEgoRaw = 3.0
+      gas = []
+      for i in range(200):
+        braking = i < 100
+        CC = structs.CarControl.new_message()
+        CC.enabled = CC.longActive = True
+        CC.actuators.accel = -1.5 if braking else accel
+        CC.actuators.longControlState = LongCtrlState.pid
+        CS.out.aEgo = -1.5 if braking else 0.0
+        controller.plan_accel = CC.actuators.accel
+        controller.plan_accel_rising = not braking
+        _, pcm_gas, _ = controller.update(CC, CS, i, i % 2 == 0)
+        gas.append(pcm_gas)
+      assert controller.nidec_gas_boost  # armed either way
+      return max(gas[100:])
+
+    assert gas_after_release(1.5) == CarControllerParams.NIDEC_GAS_MAX
+    assert gas_after_release(0.3) < CarControllerParams.NIDEC_GAS_MAX
+
   def test_full_controller_engaged_outputs_are_capnp_types(self):
     # actuatorsOutput is a capnp builder: numpy floats from the controller crash card on the first engaged frame
     CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
