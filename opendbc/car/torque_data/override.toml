@@ -100,9 +100,9 @@ legend = ["LAT_ACCEL_FACTOR", "MAX_LAT_ACCEL_MEASURED", "FRICTION"]
 "HONDA_CIVIC_2022" = [2.5, 1.2, 0.15]
 "HONDA_HRV_3G" = [2.5, 1.2, 0.2]
 
-# Civic Nidec with modified EPS firmware (VirtuallyChris/civic-nidec-eps v4: 4x torque table, stock servo gains,
+# Civic Nidec with modified EPS firmware (VirtuallyChris/civic-nidec-eps v5: faster and softer servo,
 # torque cap 3500) on the command map in honda/interface.py. From a closed-loop sim of the decompiled EPS servo, not
 # measured: the model's own estimate is ~6.5, but starting there oscillates more than stock on a light steering column.
 # 9.0 tracks a little looser and wobbles about as much as stock. torqued refines both live (+/-30% / +/-50%) and
-# latcontrol_torque.py keeps latAccelFactor at or above 7.5. Assumes the v4 firmware is flashed.
+# latcontrol_torque.py keeps latAccelFactor at or above 7.5. Assumes the v5 firmware is flashed.
 "HONDA_CIVIC" = [9.0, 2.5, 0.03]

@@ -93,12 +93,12 @@ class CarInterface(CarInterfaceBase):
       ret.longitudinalActuatorDelay = 0.25 # s
 
     if candidate == CAR.HONDA_CIVIC:
-      # modified EPS firmware (civic-nidec-eps v4) with torque control. The EPS regulates steering speed, and its output
-      # is steepest near center and flattens toward its 3500 cap. This map is the inverse of v4's static output curve, so
+      # modified EPS firmware (civic-nidec-eps v5) with torque control. The EPS regulates steering speed, and its output
+      # is steepest near center and flattens toward its 3500 cap. This map is the inverse of v5's static output curve, so
       # openpilot's torque is ~linear in EPS output. The points are dense near center, where the curve bends most.
       # Starting torque params are in torque_data/override.toml, refined live by torqued.
       ret.lateralParams.torqueBP = [0, 40, 80, 120, 180, 260, 384, 768, 1152, 1536, 1920, 2304, 2688, 3072, 3456, 3840]
-      ret.lateralParams.torqueV = [0, 192, 310, 405, 495, 566, 652, 873, 1095, 1370, 1670, 2026, 2351, 2728, 3201, 3605]
+      ret.lateralParams.torqueV = [0, 192, 310, 407, 527, 589, 677, 883, 1067, 1338, 1737, 2123, 2451, 2795, 3125, 3605]
       CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
 
     elif candidate in (CAR.HONDA_CIVIC_BOSCH, CAR.HONDA_CIVIC_BOSCH_DIESEL):
