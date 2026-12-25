@@ -23,3 +23,6 @@ fi
 
 #make clean
 make MATCHCOMPILTER=yes CXXFLAGS="-O2" -j8
+
+# test_misra.sh passes if cppcheck can't start, so make sure it does
+./cppcheck --version
