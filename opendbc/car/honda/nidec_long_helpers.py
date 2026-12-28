@@ -4,6 +4,8 @@ From mvl-boston/opendbc mdx-pedaltest (a446f930b); see nidec_long.py.
 """
 from collections import deque
 
+import numpy as np
+
 # Keep in sync with opendbc/car/honda/nidec_long.py
 NIDEC_MIN_ACCEL_SPEED_LEAD = 0.35
 # m/s of lead below which the servo is never treated as saturated (see NIDEC_DV_SAT_MIN in nidec_long)
@@ -348,6 +350,72 @@ class NidecBrakeShaper:
     change = brake - self.past.push(brake)
     later = (1.0 - NIDEC_BRAKE_SHAPE_NOW) * _interp(change, *NIDEC_BRAKE_SHAPE_FIRM_RISE, 1.0, 0.0)
     return brake - later * change
+
+
+# After a brake tap. Any brake shuts the PCM's throttle within 0.1 s and it opens again from zero, so even a 2 count tap
+# costs 1-2 s of pull. That can't be prevented, only made shorter. 54 openings on public 2016-18 Civic drives:
+#   PCM_SPEED lead 0-1 m/s, no PCM_GAS: 20 CAR_GAS counts/s;  2-3 m/s, 41: 33 counts/s;  3-5 m/s, 125: 43 counts/s
+# so a light brake comes off when the plan is about to go (NidecTapRelease), and a stronger command opens the throttle
+# until it is where the plan needs it (NidecReopen). Leaving light requests to the coasting car instead was no use
+# behind a lead car: the car takes ~1 s to start coasting, and the brake then came later and harder.
+NIDEC_TAP_DECEL = 0.6  # m/s2: a request, now or in the plan until the PCM answers, above this is not a tap
+NIDEC_TAP_GO_ACCEL = 0.1  # m/s2: a plan to be at this when the PCM answers takes the brake off now
+NIDEC_TAP_DOWNHILL = -0.15  # m/s2 of grade: steeper downhill the car doesn't stay slow without the brake
+
+
+class NidecTapRelease:
+  """Takes a light brake off in time for the throttle to be open when the plan goes again."""
+
+  def __init__(self):
+    self.released = False
+
+  def update(self, brake: float, braking: bool, v_ego: float, plan: list[float] | None) -> float:
+    """brake is the normalized request, braking whether it was let through last time, plan the planned accel from now
+    to when the PCM answers, None without a live plan."""
+    if brake <= 0.0 or plan is None or nidec_brake_low_speed(v_ego) or \
+       max(brake * NIDEC_BRAKE_ACCEL_SCALE, -min(plan)) >= NIDEC_TAP_DECEL:
+      self.released = False
+    else:
+      # once off it stays off until the plan no longer goes
+      self.released = plan[-1] >= (0.0 if self.released else NIDEC_TAP_GO_ACCEL) and (braking or self.released)
+    return 0.0 if self.released else brake
+
+
+NIDEC_REOPEN_LEAD = 3.5  # m/s, and the PCM_GAS below: the strongest command with data behind it
+NIDEC_REOPEN_GAS = 125
+NIDEC_REOPEN_S = 1.0  # at most
+NIDEC_REOPEN_SHARE = 0.7  # of the needed throttle: what is under way when the command drops does the rest
+NIDEC_REOPEN_MIN_ACCEL = 0.0  # m/s2: waits for the plan to want this
+# CAR_GAS that holds an accel on the flat: fitted on steady driving on the same drives
+NIDEC_THROTTLE_BP = [6.5, 10.0, 14.0, 19.0, 26.0]
+NIDEC_THROTTLE_COAST = [0.23, 0.35, 0.27, 0.19, 0.17]  # m/s2
+NIDEC_THROTTLE_SLOPE = [0.0250, 0.0212, 0.0193, 0.0116, 0.0059]  # m/s2 per count
+
+
+def nidec_throttle_needed(accel: float, v_ego: float) -> float:
+  """CAR_GAS counts for accel (m/s2, hill included)."""
+  coast = np.interp(v_ego, NIDEC_THROTTLE_BP, NIDEC_THROTTLE_COAST)
+  return float(max(accel + coast, 0.0) / np.interp(v_ego, NIDEC_THROTTLE_BP, NIDEC_THROTTLE_SLOPE))
+
+
+class NidecReopen:
+  """Whether to send the stronger command after a brake release while rolling."""
+
+  def __init__(self, dt: float):
+    self.dt = dt
+    self.left = 0.0
+
+  def start(self):
+    self.left = NIDEC_REOPEN_S
+
+  def update(self, accel: float, v_ego: float, car_gas: float) -> bool:
+    """accel is what the gas side is asked for, hill included."""
+    if self.left <= 0.0 or accel < NIDEC_REOPEN_MIN_ACCEL:
+      return False  # still waiting for the plan to go, or done
+    self.left -= self.dt
+    if car_gas >= NIDEC_REOPEN_SHARE * nidec_throttle_needed(accel, v_ego):
+      self.left = 0.0
+    return self.left > 0.0
 
 
 # Soft landing: the last few km/h of a stop. The wire brake is capped at BASE + SLOPE * speed (nominal m/s2), so the

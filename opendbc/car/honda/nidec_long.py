@@ -34,7 +34,8 @@ from opendbc.car.honda.nidec_long_helpers import DelayLine, NIDEC_BRAKE_ACCEL_SC
                                                 nidec_brake_scale, nidec_launch_gas, nidec_plan_boost_trigger, nidec_set_speed_governed, \
                                                 nidec_speed_channel_pinned, nidec_speed_lead_mps, nidec_stopping_brake, \
                                                 nidec_stopping_hold, nidec_uphill_hold, NidecSoftStop, NIDEC_WHEEL_SPEED_MIN, \
-                                                NidecBrakeShaper, NIDEC_BRAKE_SHAPE_DELAY
+                                                NidecBrakeShaper, NIDEC_BRAKE_SHAPE_DELAY, NidecTapRelease, \
+                                                NIDEC_TAP_DOWNHILL, NidecReopen, NIDEC_REOPEN_LEAD, NIDEC_REOPEN_GAS
 
 try:
   from openpilot.common.params import Params
@@ -287,6 +288,8 @@ class NidecLongController:
     self.braking = False
     self.brake_steady = 0.
     self.brake_rated = 0.  # brake request, rate limited
+    self.tap_release = NidecTapRelease()
+    self.reopen = NidecReopen(DT_CTRL)
     self.brake_shaper = NidecBrakeShaper(DT_CTRL)
     self.brake_last = 0.  # and shaped
     self.apply_brake_last = 0
@@ -437,6 +440,12 @@ class NidecLongController:
     ahead = np.interp(NIDEC_GAS_LOOKAHEAD_S, PLAN_T_IDXS, self.plan_accels)
     return float(np.clip(ahead - now, -NIDEC_GAS_LOOKAHEAD_MAX, NIDEC_GAS_LOOKAHEAD_MAX))
 
+  def _plan_until_gas(self):
+    """The planned accel from CP.longitudinalActuatorDelay to when the PCM answers, None without a live plan."""
+    if self.plan_accels is None:
+      return None
+    return np.interp(np.linspace(self.CP.longitudinalActuatorDelay, NIDEC_GAS_LOOKAHEAD_S, 8), PLAN_T_IDXS, self.plan_accels).tolist()
+
   def _gas_request(self, accel):
     """The accel to ask the gas side for: actuators.accel, but no more than the plan during a launch.
 
@@ -561,6 +570,8 @@ class NidecLongController:
       if (actuators.longControlState == LongCtrlState.pid) and (not CS.out.stockAeb) and (not CS.out.gasPressed) \
          and (1e-5 <= CS.out.vEgo <= CS.out.cruiseState.speed - 2.):
         self.creep_factor = 0.0
+      if actuators.longControlState == LongCtrlState.pid and not CS.out.stockAeb and hill_brake > NIDEC_TAP_DOWNHILL:
+        brake = self.tap_release.update(brake, self.braking, CS.out.vEgo, self._plan_until_gas())
     else:
       self.accel = 0.0
       adjust_accel = 0.0
@@ -605,6 +616,9 @@ class NidecLongController:
       gf_eff = sum(w * self.gas_factors[band] for band, w in gas_w.items())
       ga_eff = sum(w * self.gas_alphas[band] for band, w in gas_w.items())
       pcm_accel = int(np.clip((ga_eff + gas_accel * gf_eff / 1.44) / max_accel, 0.0, 1.0) * self.params.NIDEC_GAS_MAX)
+      if self.reopen.update(float(self.accel) + self.gas_lookahead + hill_brake - over, CS.out.vEgo, CS.car_gas) and not set_speed_governed:
+        pcm_speed = max(pcm_speed, CS.out.vEgo + NIDEC_REOPEN_LEAD)
+        pcm_accel = max(pcm_accel, NIDEC_REOPEN_GAS)
       if pcm_accel > 0:
         pcm_speed = max(pcm_speed, 1.0)  # prevent a fault: always send a positive speed with gas
     max_speedcontrol = pcm_speed > 99.999
@@ -876,6 +890,8 @@ class NidecLongController:
     # openpilot brake release: the gas channel restarts from a dead state, like an override release
     if (self.apply_brake_last > 0) and (apply_brake == 0) and CC.longActive and (not self.launch_active):
       self.gas_recovery_ticks = GAS_RECOVERY_TICKS
+      if CS.car_gas_available:  # nothing else shows when the throttle is open
+        self.reopen.start()
 
     if not set_speed_governed:
       self.gas_factors_nomaxspeed = dict(self.gas_factors)

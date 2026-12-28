@@ -6,7 +6,8 @@ from opendbc.car import DT_CTRL, structs
 from opendbc.car.honda.interface import CarInterface
 from opendbc.car.honda.nidec_long import LEARNED_VERSION, NIDEC_BREAK_WAIT_TICKS, NIDEC_GAS_BANDS, NIDEC_GAS_PID_REF_DELAY_S, \
                                             NIDEC_LAUNCH_KICK_TICKS, NIDEC_SPEED_BANDS, LearnedStore, NidecLongController
-from opendbc.car.honda.nidec_long_helpers import NIDEC_BRAKE_ACCEL_SCALE, NIDEC_BRAKE_BANDS
+from opendbc.car.honda.nidec_long_helpers import NIDEC_BRAKE_ACCEL_SCALE, NIDEC_BRAKE_BANDS, NIDEC_REOPEN_LEAD, NIDEC_REOPEN_S, NidecReopen, \
+                                                    NidecTapRelease, nidec_throttle_needed
 from opendbc.car.honda.values import CAR, CarControllerParams
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -46,6 +47,18 @@ def drive(controller, plan, enabled=True, gas_pressed_at=()):
       v = max(v + a * DT_CTRL, 0.0)
       frame += 1
   return out
+
+
+class PlanSM:
+  def __init__(self, accels):
+    self.alive, self.updated = {'longitudinalPlan': True}, {'longitudinalPlan': True}
+    self.msg = type("P", (), {"accels": accels})()
+
+  def update(self, timeout=0):
+    pass
+
+  def __getitem__(self, k):
+    return self.msg
 
 
 def make_controller():
@@ -106,17 +119,6 @@ class TestNidecLong:
       assert brake_cmd is None or brake_cmd[0] == 0, f"braked at frame {i}"
 
   def test_gas_leads_a_rising_plan(self):
-    class PlanSM:
-      def __init__(self, accels):
-        self.alive, self.updated = {'longitudinalPlan': True}, {'longitudinalPlan': True}
-        self.msg = type("P", (), {"accels": accels})()
-
-      def update(self, timeout=0):
-        pass
-
-      def __getitem__(self, k):
-        return self.msg
-
     def gas_after(plan_sm):
       controller = make_controller()
       controller.plan_sm = plan_sm
@@ -233,6 +235,60 @@ class TestNidecLong:
     assert out[149] > 0
     assert out[-1] == 0
     assert out[155] < out[149]
+
+  def test_a_light_brake_is_off_in_time_for_the_gas(self):
+    tap = NidecTapRelease()
+    assert tap.update(0.05, True, 7.0, [-0.3, -0.3]) == 0.05
+    assert tap.update(0.05, True, 7.0, [-0.3, 0.2]) == 0.0
+    assert tap.update(0.05, False, 7.0, [-0.3, 0.05]) == 0.0  # a noisy plan doesn't put it back on
+    assert tap.update(0.05, False, 7.0, [-0.3, -0.05]) == 0.05
+
+  def test_only_a_light_brake_comes_off_early(self):
+    for brake, braking, v_ego, plan in ((0.3, True, 7.0, [-0.3, 0.2]), (0.05, True, 7.0, [-1.0, 0.2]), (0.05, True, 0.5, [-0.3, 0.2]),
+                                        (0.05, True, 7.0, None), (0.05, False, 7.0, [-0.3, 0.2])):
+      assert NidecTapRelease().update(brake, braking, v_ego, plan) == brake
+
+  @staticmethod
+  def tap(go, car_gas=0.0, available=True, v=7.0):
+    """(PCM_SPEED lead, PCM_GAS, brake) per frame from the end of a 1 s brake on, the plan then asking for go."""
+    controller = make_controller()
+    CS = FakeCS()
+    CS.out.vEgo = CS.out.vEgoRaw = v
+    CS.car_gas, CS.car_gas_available = car_gas, available
+    out, brake = [], 0
+    for i in range(400):
+      CC = structs.CarControl.new_message()
+      CC.enabled = CC.longActive = True
+      CC.actuators.accel = -0.5 if i < 100 else go
+      CC.actuators.longControlState = LongCtrlState.pid
+      pcm_speed, pcm_gas, brake_cmd = controller.update(CC, CS, i, i % 2 == 0)
+      if brake_cmd is not None:
+        brake = brake_cmd[0]
+      if i >= 100:
+        out.append((pcm_speed - v, pcm_gas, brake))
+    return out
+
+  def test_the_throttle_is_opened_quickly_after_a_tap(self):
+    out = self.tap(0.4)
+    kick = [i for i, (lead, _, _) in enumerate(out) if lead >= NIDEC_REOPEN_LEAD - 0.01]
+    assert kick and kick[-1] - kick[0] <= NIDEC_REOPEN_S / DT_CTRL
+    assert all(brake == 0 for _, _, brake in out[kick[0]:])
+    assert all(brake == 0 or gas == 0 for _, gas, brake in out)
+    assert out[-1][0] < 2.5
+
+  def test_no_quick_opening_without_need(self):
+    for args in ((0.0,), (0.4, 60.0), (0.4, 0.0, False)):  # nothing to pull for, already open, no throttle reading
+      assert max(lead for lead, _, _ in self.tap(*args)) < NIDEC_REOPEN_LEAD - 0.5, args
+
+  def test_quick_opening_ends_with_the_throttle_open(self):
+    need = nidec_throttle_needed(0.5, 10.0)
+    assert 30 < need < 50
+    reopen = NidecReopen(DT_CTRL)
+    assert not reopen.update(0.5, 10.0, 0.0)
+    reopen.start()
+    assert reopen.update(0.5, 10.0, 0.0)
+    assert not reopen.update(0.5, 10.0, need)
+    assert not reopen.update(0.5, 10.0, 0.0)  # once per release
 
   def test_rolling_back_does_not_take_the_launch_gas_away(self):
     controller = make_controller()
