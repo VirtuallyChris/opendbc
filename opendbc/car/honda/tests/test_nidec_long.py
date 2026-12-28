@@ -4,7 +4,8 @@ from collections import defaultdict
 
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.honda.interface import CarInterface
-from opendbc.car.honda.nidec_long import LEARNED_VERSION, NIDEC_GAS_BANDS, NIDEC_SPEED_BANDS, LearnedStore, NidecLongController
+from opendbc.car.honda.nidec_long import LEARNED_VERSION, NIDEC_GAS_BANDS, NIDEC_GAS_PID_REF_DELAY_S, NIDEC_SPEED_BANDS, \
+                                            LearnedStore, NidecLongController
 from opendbc.car.honda.nidec_long_helpers import NIDEC_BRAKE_ACCEL_SCALE, NIDEC_BRAKE_BANDS
 from opendbc.car.honda.values import CAR, CarControllerParams
 
@@ -138,6 +139,23 @@ class TestNidecLong:
     assert rising[0] > flat[0] and rising[1] > flat[1]
     assert gas_after(None)[2] == 0.0  # no plan: no lookahead
 
+  def test_the_gas_integral_waits_for_the_car_to_answer(self):
+    # the car answers the gas ~1.2 s late: a car that does exactly that has no error to integrate, at any speed
+    for v in (8.0, 15.0, 30.0):
+      controller = make_controller()
+      CS = FakeCS()
+      CS.out.vEgo = CS.out.vEgoRaw = v
+      late = round(NIDEC_GAS_PID_REF_DELAY_S / DT_CTRL)
+      plan = [0.2] * 300 + [1.0] * 400
+      for i, accel in enumerate(plan):
+        CC = structs.CarControl.new_message()
+        CC.enabled = CC.longActive = i > 0  # the reference starts at the car's own accel
+        CC.actuators.accel = accel
+        CC.actuators.longControlState = LongCtrlState.pid
+        CS.out.aEgo = plan[max(i - late, 0)]
+        controller.update(CC, CS, i, i % 2 == 0)
+      assert abs(controller.nidec_pid_factor) < 0.05
+
   def test_release_boost_only_on_hard_launches(self):
     def gas_after_release(accel):
       controller = make_controller()
@@ -180,6 +198,41 @@ class TestNidecLong:
     for grade in (0.05, 0.10, 0.15):
       assert held_brake(math.atan(grade), -0.1) > 9.81 * grade
       assert held_brake(math.atan(grade), 1.0) == 0.0  # a plan to go releases it
+
+  @staticmethod
+  def brakes(accels, v=12.0):
+    """Wire brake counts for a 100 Hz accel request, the car doing as asked."""
+    controller = make_controller()
+    CS = FakeCS()
+    CS.out.vEgo = CS.out.vEgoRaw = v
+    out = []
+    for i, accel in enumerate(accels):
+      CC = structs.CarControl.new_message()
+      CC.enabled = CC.longActive = True
+      CC.actuators.accel = accel
+      CC.actuators.longControlState = LongCtrlState.pid
+      CS.out.aEgo = accel
+      _, _, brake_cmd = controller.update(CC, CS, i, i % 2 == 0)
+      if brake_cmd is not None:
+        out.append(brake_cmd[0])
+    return out
+
+  def test_the_brake_follows_a_plan_that_turns_around(self):
+    # 0.1 m/s2 up and down over 2 s is five counts: inside upstream's dead band, which held the command flat
+    wave = [-1.4 - 0.1 * (1 - abs((i % 200) / 100 - 1)) for i in range(1000)]
+    out = self.brakes([-1.4] * 300 + wave)[200:]
+    flat = longest = 0
+    for a, b in zip(out, out[1:], strict=False):
+      assert abs(b - a) <= 1
+      flat = flat + 1 if a == b else 0
+      longest = max(longest, flat)
+    assert longest * 2 * DT_CTRL < 0.8
+
+  def test_the_brake_is_off_at_once_when_the_plan_is_to_go(self):
+    out = self.brakes([-1.5] * 300 + [0.5] * 40)
+    assert out[149] > 0
+    assert out[-1] == 0
+    assert out[155] < out[149]
 
   def test_rolling_back_does_not_take_the_launch_gas_away(self):
     controller = make_controller()

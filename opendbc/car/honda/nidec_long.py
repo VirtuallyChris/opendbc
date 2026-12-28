@@ -34,7 +34,8 @@ from opendbc.car.honda.nidec_long_helpers import DelayLine, NIDEC_BRAKE_ACCEL_SC
                                                 nidec_brake_scale, nidec_launch_gas, nidec_launch_lead, \
                                                 nidec_plan_boost_trigger, nidec_set_speed_governed, \
                                                 nidec_speed_channel_pinned, nidec_speed_lead_mps, nidec_stopping_brake, \
-                                                nidec_stopping_hold, nidec_uphill_hold, NIDEC_WHEEL_SPEED_MIN
+                                                nidec_stopping_hold, nidec_uphill_hold, NidecSoftStop, NIDEC_WHEEL_SPEED_MIN, \
+                                                NidecBrakeShaper, NIDEC_BRAKE_SHAPE_DELAY
 
 try:
   from openpilot.common.params import Params
@@ -108,18 +109,16 @@ GAS_RECOVERY_TICKS = 200
 # now for what the plan wants when it answers. Bounded, and zero without a live plan.
 # longitudinalPlan.accels time grid: ModelConstants.T_IDXS[:CONTROL_N]
 PLAN_T_IDXS = [10.0 * (i / 32) ** 2 for i in range(17)]
-NIDEC_GAS_LOOKAHEAD_S = 0.9
+NIDEC_GAS_LOOKAHEAD_S = 1.2
 NIDEC_GAS_LOOKAHEAD_MAX = 1.0  # m/s2
-# Gas-side integral at city speeds. nidec_pid compared aEgo with the plan now, but the car is answering the
-# command sent ~1 s ago, so after every pull-away it integrated an error the car was about to fix, swung the gas
-# back, and the car surged on a ~5 s cycle. Below NIDEC_GAS_PID_CITY_BP[0] the gas side compares with the gas
-# command (plan + lookahead) from NIDEC_GAS_PID_REF_DELAY_S ago at half the gain, fading back to the plain
-# integral by NIDEC_GAS_PID_CITY_BP[1]. On the Civic plant from real drives: city surge (accel std about a steady
-# plan) -15..-18%, tracking slightly better, highway unchanged; applied at highway speed it made learned
-# highway tracking worse, so it stops there.
-NIDEC_GAS_PID_REF_DELAY_S = 0.9
-NIDEC_GAS_PID_CITY_SCALE = 0.5
-NIDEC_GAS_PID_CITY_BP = [13.0, 20.0]  # m/s
+# Gas-side integral. nidec_pid compared aEgo with the plan now, but the car is answering the command sent ~1 s ago, so
+# after every pull-away it integrated an error the car was about to fix, swung the gas back, and the car surged on a
+# ~5 s cycle. The gas side compares with the gas command (plan + lookahead) from NIDEC_GAS_PID_REF_DELAY_S ago, at
+# NIDEC_GAS_PID_SCALE of the gain. Civic sim, nine cars from quick to slow to answer: accel off the plan 0.26 -> 0.21
+# m/s2, on a hill half. It also holds with a plan that sees 0.4 s ahead and with a noisy one, where a longer lookahead
+# starts to cost speed tracking.
+NIDEC_GAS_PID_REF_DELAY_S = 1.2
+NIDEC_GAS_PID_SCALE = 0.35
 
 DEFAULTS = {
   "average_factor": 0.5,   # PCM one-pole smoothing of PCM_GAS, as modeled by the feedforward
@@ -196,7 +195,9 @@ def compute_brake_nidec(accel, speed, creep_factor):
 def actuator_hysteresis(brake, braking, brake_steady):
   brake_hyst_on = 0.02    # to activate brakes exceed this value
   brake_hyst_off = 0.005  # to deactivate brakes below this value
-  brake_hyst_gap = 0.01   # don't change brake command for small oscillations within this value
+  # don't change brake command for small oscillations within this value: half a count. Upstream's 0.01 held the command
+  # flat and then moved it in steps, which the ringing brake pressure (see NidecBrakeShaper) turned into jerks
+  brake_hyst_gap = 0.002
 
   if (brake < brake_hyst_on and not braking) or brake < brake_hyst_off:
     brake = 0.
@@ -268,7 +269,9 @@ class NidecLongController:
 
     self.braking = False
     self.brake_steady = 0.
-    self.brake_last = 0.
+    self.brake_rated = 0.  # brake request, rate limited
+    self.brake_shaper = NidecBrakeShaper(DT_CTRL)
+    self.brake_last = 0.  # and shaped
     self.apply_brake_last = 0
     self.last_applied_brake = 0.0
     self.last_pump_ts = 0.
@@ -297,12 +300,13 @@ class NidecLongController:
     self.nidec_pid_factor = 0.0
 
     # Both brake-side integrators read the accel the brake delivers now against the command it is
-    # answering, CP.longitudinalActuatorDelay ago. plan_accel_delay runs every tick (nidec_pid),
+    # answering, CP.longitudinalActuatorDelay and the shaper's delay ago. plan_accel_delay runs every tick (nidec_pid),
     # brake_cmd_delay at the 50 Hz brake send (accel command, normalized brake, speed, whether a brake
     # request was up and whether the brake floor set the brake).
-    self.plan_accel_delay = DelayLine(CP.longitudinalActuatorDelay, DT_CTRL)
+    brake_delay = CP.longitudinalActuatorDelay + NIDEC_BRAKE_SHAPE_DELAY
+    self.plan_accel_delay = DelayLine(brake_delay, DT_CTRL)
     self.gas_ref_delay = DelayLine(NIDEC_GAS_PID_REF_DELAY_S, DT_CTRL)
-    self.brake_cmd_delay = DelayLine(CP.longitudinalActuatorDelay, 2 * DT_CTRL, (0.0, 0.0, 0.0, False, False))
+    self.brake_cmd_delay = DelayLine(brake_delay, 2 * DT_CTRL, (0.0, 0.0, 0.0, False, False))
 
     self.windfactor = get("wind_factor", DEFAULTS["wind_factor"])
     self.windfactor_before_gasmax = self.windfactor_before_brake = self.windfactor
@@ -315,6 +319,7 @@ class NidecLongController:
     self.brake_pid_factor = 0.0
     self.gas_off_time = 0.0  # s the gas wire has been at zero, counted at the 50 Hz brake send
     self.accel_valid = NidecAccelValid(DT_CTRL)
+    self.soft_stop = NidecSoftStop(2 * DT_CTRL)
 
     # PCM_GAS feedforward: a model of the PCM's one-pole smoothing of our commands
     self.prior_gas_average = 0.0
@@ -444,16 +449,15 @@ class NidecLongController:
       if (actuators.longControlState in (LongCtrlState.pid, LongCtrlState.stopping)) and \
          (CS.out.vEgo > 1e-5 or actuators.accel > 1e-5) and (not CS.out.stockAeb) and (not CS.out.gasPressed):
         old_i = self.nidec_pid.i
-        # while the brake is on, aEgo answers the plan a brake delay ago; the gas side keeps the undelayed
-        # error (its lag is the speed servo's, handled by its learners)
+        # aEgo answers the plan a brake delay ago while the brake is on, else the gas command a gas delay ago
         braking = self.apply_brake_last > 0
-        city = float(np.interp(CS.out.vEgo, NIDEC_GAS_PID_CITY_BP, [1.0, 0.0]))
-        gas_side_ref = city * gas_ref + (1 - city) * actuators.accel
-        pid_accel_ref = accel_delayed if braking else gas_side_ref
+        pid_accel_ref = accel_delayed if braking else gas_ref
         # no error where aEgo is the speed filter answering a wheel speed sensor edge (see NidecAccelValid)
         pid_error = pid_accel_ref - CS.out.aEgo if (accel_valid or actuators.accel >= 1e-5) else 0.0
+        if not self.soft_stop.learn_ok:
+          pid_error = 0.0  # the soft landing brakes less than asked on purpose
         if not braking:
-          pid_error *= city * NIDEC_GAS_PID_CITY_SCALE + (1 - city)
+          pid_error *= NIDEC_GAS_PID_SCALE
         self.nidec_pid_factor = self.nidec_pid.update(error=pid_error, speed=CS.out.vEgo)
         # don't drop the integral at the launch lurch, nor for the rest of a launch window: it would only
         # hand an offset to the brake at window exit
@@ -513,7 +517,8 @@ class NidecLongController:
       self.nidec_pid.reset()
 
     pre_limit_brake, self.braking, self.brake_steady = actuator_hysteresis(brake, self.braking, self.brake_steady)
-    self.brake_last = rate_limit(pre_limit_brake, self.brake_last, -2., 3 * DT_CTRL)
+    self.brake_rated = rate_limit(pre_limit_brake, self.brake_rated, -2., 3 * DT_CTRL)
+    self.brake_last = self.brake_shaper.update(self.brake_rated)
 
     wind_brake_ms2 = np.interp(CS.out.vEgo, [0.0, 13.4, 22.4, 31.3, 40.2], [0.000, 0.049, 0.136, 0.267, 0.441])
 
@@ -775,6 +780,7 @@ class NidecLongController:
       self.brake_cmd_delay.push((float(self.accel), float(apply_brake), float(CS.out.vEgo), self.brake_last > 0, floor_bound))
     self.gas_off_time = self.gas_off_time + 2 * DT_CTRL if self.new_accel == 0 else 0.0
     if (actuators.longControlState == LongCtrlState.pid) and (CS.out.vEgo > 1e-5) and (not CS.out.stockAeb) and accel_valid and \
+       self.soft_stop.learn_ok and \
        (not ((self.accel >= 1e-5) and CS.out.vEgo < 1.0)):  # don't wind the integrators at the launch lurch
       # delivered accel vs the command a brake delay ago, learned by the speed nodes the car was at then:
       # weighted by the brake it teaches the gain (slope); at light or fully absorbed braking the coast decel
@@ -793,11 +799,16 @@ class NidecLongController:
       apply_brake = nidec_stopping_brake(apply_brake * brakefactor, self.last_applied_brake,
                                          nidec_stopping_hold(hill_brake), 2 * DT_CTRL) / brakefactor
     wire_brake = min(apply_brake * brakefactor, 1.0)
-    # stopped (the wheel speeds read zero) without a plan to go: the grade must be held, not taken off the brake
-    if CC.longActive and (not CS.out.gasPressed) and (CS.out.vEgoRaw < NIDEC_WHEEL_SPEED_MIN) and (actuators.accel <= 0.0):
-      wire_brake = nidec_uphill_hold(wire_brake, self.last_applied_brake, hill_brake, 2 * DT_CTRL)
+    speed_valid = CS.out.vEgoRaw >= NIDEC_WHEEL_SPEED_MIN
     if CC.longActive:
       wire_brake = nidec_brake_no_release(wire_brake, self.last_applied_brake, CS.out.vEgo, actuators.accel)
+      wire_brake = self.soft_stop.update(wire_brake, self.last_applied_brake, CS.out.vEgo, speed_valid, actuators.accel, hill_brake)
+    else:
+      self.soft_stop.reset()
+    # stopped or about to, without a plan to go: the grade must be held, not taken off the brake
+    if CC.longActive and (not CS.out.gasPressed) and (actuators.accel <= 0.0):
+      hold_share = self.soft_stop.hold_share(CS.out.vEgo, actuators.longControlState == LongCtrlState.stopping)
+      wire_brake = nidec_uphill_hold(wire_brake, self.last_applied_brake, hill_brake, 2 * DT_CTRL, hold_share)
     self.last_applied_brake = wire_brake
     apply_brake = int(np.clip(wire_brake * self.params.NIDEC_BRAKE_MAX, 0, self.params.NIDEC_BRAKE_MAX - 1))
     pump_on, self.last_pump_ts = brake_pump_hysteresis(apply_brake, self.apply_brake_last, self.last_pump_ts, ts)

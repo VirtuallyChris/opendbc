@@ -324,15 +324,123 @@ NIDEC_UPHILL_HOLD_MARGIN = 1.25
 NIDEC_UPHILL_HOLD_RATE = 2.0
 
 
-def nidec_uphill_hold(brake: float, last: float, hill_accel: float, dt: float) -> float:
+def nidec_uphill_hold(brake: float, last: float, hill_accel: float, dt: float, share: float = 1.0) -> float:
   """Normalized wire brake that keeps a car stopped on an uphill from rolling back.
 
   The brake request has the grade taken off it, which is right while the car rolls forward and the
   hill helps it slow. Once it stands the same grade pulls it backwards, and after a gentle stop the
-  request left over is less than the grade. hill_accel is sin(pitch) * g, positive uphill.
+  request left over is less than the grade. hill_accel is sin(pitch) * g, positive uphill. share is how much of
+  the hold to ask for: it starts just before the car stands, for the brake to be there when it does.
   """
-  hold = min(NIDEC_UPHILL_HOLD_MARGIN * max(hill_accel, 0.0) / NIDEC_BRAKE_ACCEL_SCALE, 1.0)
+  hold = share * min(NIDEC_UPHILL_HOLD_MARGIN * max(hill_accel, 0.0) / NIDEC_BRAKE_ACCEL_SCALE, 1.0)
   return max(brake, min(last + NIDEC_UPHILL_HOLD_RATE * dt / NIDEC_BRAKE_ACCEL_SCALE, hold))
+
+
+# The brake hydraulics ring when the pressure builds. Fitted on public 2016-18 Civic drives (BRAKE_PRESSURE against
+# COMPUTER_BRAKE, moving, driver's foot off): 0.04 s of delay, then a second order at 11 rad/s with a damping ratio of
+# 0.25, so a step up overshoots by about 40% half a second later and sags back. Coming down it is damped better (0.44).
+NIDEC_BRAKE_RING_HALF_PERIOD = 0.29  # s
+NIDEC_BRAKE_SHAPE_NOW = 0.7  # share of a change sent at once, the rest half a ring later: the two rings cancel
+# normalized brake: a request that came up by more than this within half a ring is firm braking, and the holdback fades out
+NIDEC_BRAKE_SHAPE_FIRM_RISE = (0.15, 0.35)
+NIDEC_BRAKE_SHAPE_DELAY = (1.0 - NIDEC_BRAKE_SHAPE_NOW) * NIDEC_BRAKE_RING_HALF_PERIOD  # s, on average
+
+
+class NidecBrakeShaper:
+  """Two-step input shaper on the normalized brake request, against the ringing above.
+
+  Firm braking is not held back (see NIDEC_BRAKE_SHAPE_FIRM_RISE), and a full release is not delayed.
+  """
+
+  def __init__(self, dt: float):
+    self.past = DelayLine(NIDEC_BRAKE_RING_HALF_PERIOD, dt)
+
+  def update(self, brake: float) -> float:
+    if brake <= 0.0:
+      self.past.reset(0.0)
+      return 0.0
+    change = brake - self.past.push(brake)
+    later = (1.0 - NIDEC_BRAKE_SHAPE_NOW) * _interp(change, *NIDEC_BRAKE_SHAPE_FIRM_RISE, 1.0, 0.0)
+    return brake - later * change
+
+
+# Soft landing: the last few km/h of a stop. The wire brake is capped at BASE + SLOPE * speed (nominal m/s2), so the
+# decel eases off as the car stops instead of ending in a jolt. At 0.3 m/s, where the wheel speeds stop reading, that is
+# the stopping hold.
+NIDEC_SOFT_STOP_BASE = 0.55
+NIDEC_SOFT_STOP_SLOPE = 0.6  # nominal m/s2 per m/s
+NIDEC_SOFT_STOP_SPEED = 3.0  # m/s
+NIDEC_SOFT_STOP_MIN_BRAKE = 0.05  # normalized: an uphill does most of the slowing, but keep some brake on
+# a plan that asks for firm braking gets it: the cap fades out between these (m/s2; the stopping ramp ends at 2.0)
+NIDEC_SOFT_STOP_FIRM_DECEL = (2.2, 3.0)
+# but not at walking pace, fading out between these speeds (m/s): a car stopping a few cm long makes the plan spike, and
+# from there the cap costs ~0.3 m at most
+NIDEC_SOFT_STOP_FIRM_SPEED = (1.5, 2.5)
+NIDEC_SOFT_STOP_RELEASE_RATE = 3.0  # nominal m/s2 per second, the brake coming down to the cap
+NIDEC_SOFT_STOP_STILL_RATE = 0.3  # and coming up while the wheel speeds read zero
+NIDEC_SOFT_STOP_ROLL_RATE = 1.5  # and if they read again before the plan is to go
+# speeds (m/s) between which an uphill hold builds up at the end of a stop
+NIDEC_SOFT_STOP_HOLD_SPEED = (0.4, 0.9)
+# still rolling after this long (s) on the cap: it comes up at this rate (nominal m/s2 per second) until the car stops
+NIDEC_SOFT_STOP_MAX_TIME = 2.0
+NIDEC_SOFT_STOP_OVERTIME_RATE = 0.5
+# s the brake learners stay off after the cap let go: the car still answers the capped brake
+NIDEC_SOFT_STOP_LEARN_DELAY = 0.3
+
+
+class NidecSoftStop:
+  """Caps the normalized wire brake at the end of a stop.
+
+  Near a stop the planner asks for more and more decel over the last half meter and the brake answered it in full: in
+  the Civic sim 21% -> 43% in the last 1.2 s, the car slowing at 1.0 m/s2 and then 2.2 as it stopped.
+  binding is whether the cap, not the request, sets the brake; learn_ok is off while the car answers a capped brake,
+  so no learner makes up for it.
+  stopped is set when the wheel speeds read zero and stays until the plan is to go: the brake does not come down in
+  between. The wheel speeds have no sign, so a car rolling back on a hill looks like one that still has to stop gently.
+  """
+
+  def __init__(self, dt: float):
+    self.dt = dt
+    self.reset()
+
+  def reset(self) -> None:
+    self.binding = False
+    self.stopped = False
+    self.time = 0.0
+    self.since = NIDEC_SOFT_STOP_LEARN_DELAY
+
+  @property
+  def learn_ok(self) -> bool:
+    return self.since >= NIDEC_SOFT_STOP_LEARN_DELAY
+
+  def hold_share(self, v_ego: float, stopping: bool) -> float:
+    """How much of the uphill hold to ask for (see nidec_uphill_hold)."""
+    if self.stopped:
+      return 1.0
+    return _interp(v_ego, *NIDEC_SOFT_STOP_HOLD_SPEED, 1.0, 0.0) if stopping else 0.0
+
+  def update(self, brake: float, last: float, v_ego: float, speed_valid: bool, plan_accel: float, hill_accel: float) -> float:
+    """brake is this frame's wire brake, last the one before it, hill_accel sin(pitch) * g (positive uphill)."""
+    step = self.dt / NIDEC_BRAKE_ACCEL_SCALE
+    self.stopped = plan_accel <= 0.0 and v_ego < NIDEC_SOFT_STOP_SPEED and (self.stopped or not speed_valid)
+    if self.stopped:
+      brake = max(brake, last)
+    capped = brake
+    if plan_accel <= 0.0 and v_ego < NIDEC_SOFT_STOP_SPEED:
+      if not self.stopped:
+        cap = (NIDEC_SOFT_STOP_BASE + NIDEC_SOFT_STOP_SLOPE * v_ego - hill_accel) / NIDEC_BRAKE_ACCEL_SCALE
+        cap += max(self.time - NIDEC_SOFT_STOP_MAX_TIME, 0.0) * NIDEC_SOFT_STOP_OVERTIME_RATE / NIDEC_BRAKE_ACCEL_SCALE
+        cap = max(cap, NIDEC_SOFT_STOP_MIN_BRAKE, last - NIDEC_SOFT_STOP_RELEASE_RATE * step)
+      else:
+        # hold, and only creep up from there
+        rate = NIDEC_SOFT_STOP_ROLL_RATE if speed_valid else NIDEC_SOFT_STOP_STILL_RATE
+        cap = max(last + rate * step, min(last + NIDEC_STOPPING_HOLD_RATE * step, nidec_stopping_hold(hill_accel)))
+      firm = _interp(-plan_accel, *NIDEC_SOFT_STOP_FIRM_DECEL, 0.0, 1.0) * _interp(v_ego, *NIDEC_SOFT_STOP_FIRM_SPEED, 0.0, 1.0)
+      capped = min(brake, cap + firm * max(brake - cap, 0.0))
+    self.binding = capped < brake
+    self.time = self.time + self.dt if self.binding else 0.0
+    self.since = 0.0 if self.binding else min(self.since + self.dt, NIDEC_SOFT_STOP_LEARN_DELAY)
+    return capped
 
 
 class NidecAccelValid:

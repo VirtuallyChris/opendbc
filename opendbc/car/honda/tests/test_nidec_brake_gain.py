@@ -7,7 +7,9 @@ from opendbc.car.honda.nidec_long_helpers import NIDEC_ACCEL_SETTLE_TIME, NIDEC_
                                                 nidec_brake_coast_error, nidec_brake_floor, nidec_brake_gain_error, nidec_brake_guard, \
                                                 NIDEC_BRAKE_LOW_SPEED, nidec_brake_low_speed, nidec_brake_no_release, \
                                                 nidec_brake_scale, nidec_stopping_brake, nidec_stopping_hold, \
-                                                NIDEC_UPHILL_HOLD_RATE, nidec_uphill_hold
+                                                NIDEC_UPHILL_HOLD_RATE, nidec_uphill_hold, \
+                                                NIDEC_BRAKE_RING_HALF_PERIOD, NIDEC_BRAKE_SHAPE_NOW, NidecBrakeShaper, \
+                                                NIDEC_SOFT_STOP_LEARN_DELAY, NIDEC_SOFT_STOP_SPEED, NIDEC_SOFT_STOP_STILL_RATE, NidecSoftStop
 
 DT = 0.02
 GAS_OFF = NIDEC_BRAKE_COAST_GAS_OFF_MIN
@@ -244,6 +246,148 @@ class TestUphillHold(unittest.TestCase):
   def test_never_below_the_request_nor_above_full(self):
     self.assertEqual(nidec_uphill_hold(0.6, 0.2, 0.98, DT), 0.6)
     self.assertEqual(nidec_uphill_hold(0.0, 1.0, 9.8, DT), 1.0)
+
+  def test_share_scales_the_hold(self):
+    brake = 0.0
+    for _ in range(100):
+      brake = nidec_uphill_hold(0.0, brake, 0.98, DT, 0.5)
+    self.assertAlmostEqual(brake, 0.5 * 1.25 * 0.98 / NIDEC_BRAKE_ACCEL_SCALE)
+    self.assertEqual(nidec_uphill_hold(0.1, 0.1, 0.98, DT, 0.0), 0.1)
+
+
+class TestBrakeShaper(unittest.TestCase):
+  DT = 0.01
+  HALF = round(NIDEC_BRAKE_RING_HALF_PERIOD / DT)
+
+  def settled(self, brake):
+    shaper = NidecBrakeShaper(self.DT)
+    for _ in range(100):
+      out = shaper.update(brake)
+    self.assertAlmostEqual(out, brake)
+    return shaper
+
+  def test_a_step_is_sent_in_two_parts_half_a_ring_apart(self):
+    for to in (0.28, 0.12):  # up and down
+      shaper = self.settled(0.2)
+      out = [shaper.update(to) for _ in range(100)]
+      self.assertAlmostEqual(out[0], 0.2 + NIDEC_BRAKE_SHAPE_NOW * (to - 0.2))
+      self.assertAlmostEqual(out[self.HALF - 2], out[0])
+      self.assertAlmostEqual(out[self.HALF + 1], to)
+
+  @staticmethod
+  def pressure(cmd, w=10.99, zeta=0.25, dt=0.01):
+    p, r = cmd[0], 0.0
+    out = []
+    for u in cmd:
+      r += (w * w * (u - p) - 2 * zeta * w * r) * dt
+      p += r * dt
+      out.append(p)
+    return out
+
+  def test_the_ringing_brake_overshoots_a_step_less(self):
+    shaper = self.settled(0.2)
+    raw = [0.2] * 10 + [0.28] * 300
+    shaped = [shaper.update(b) for b in raw]
+    over_raw = max(self.pressure(raw)) - 0.28
+    self.assertGreater(over_raw, 0.3 * 0.08)
+    self.assertLess(max(self.pressure(shaped)) - 0.28, 0.4 * over_raw)
+
+  def test_firm_braking_is_not_held_back(self):
+    shaper = self.settled(0.1)
+    self.assertAlmostEqual(shaper.update(0.6), 0.6)
+
+  def test_a_bigger_request_is_never_answered_with_less_brake(self):
+    out = []
+    for to in range(20, 100):
+      out.append(self.settled(0.2).update(to / 100))
+    self.assertEqual(out, sorted(out))
+
+  def test_a_full_release_is_immediate_and_forgotten(self):
+    shaper = self.settled(0.3)
+    self.assertEqual(shaper.update(0.0), 0.0)
+    self.assertAlmostEqual(shaper.update(0.1), NIDEC_BRAKE_SHAPE_NOW * 0.1)  # nothing left of the old 0.3
+
+
+class TestSoftStop(unittest.TestCase):
+  STEP = DT / NIDEC_BRAKE_ACCEL_SCALE
+
+  @staticmethod
+  def stop(soft, request, v=2.9, plan=-2.0, hill=0.0, decel=1.5):
+    """The wire brake at each speed down to where the wheel speeds stop reading."""
+    out, brake = [], request
+    while v > 0.3:
+      brake = soft.update(request, brake, v, True, plan, hill)
+      out.append((v, brake))
+      v -= decel * DT
+    return out
+
+  def test_brake_eases_off_down_to_about_the_stopping_hold(self):
+    out = self.stop(NidecSoftStop(DT), 0.45)
+    self.assertTrue(all(b1 <= b0 for (_, b0), (_, b1) in zip(out, out[1:], strict=False)))
+    self.assertAlmostEqual(out[-1][1], nidec_stopping_hold(0.0), delta=0.01)
+
+  def test_a_light_request_is_untouched(self):
+    self.assertTrue(all(b == 0.1 for _, b in self.stop(NidecSoftStop(DT), 0.1)))
+
+  def test_nothing_above_the_soft_landing_speeds_nor_with_a_plan_to_go(self):
+    soft = NidecSoftStop(DT)
+    self.assertEqual(soft.update(0.6, 0.6, NIDEC_SOFT_STOP_SPEED, True, -2.0, 0.0), 0.6)
+    self.assertEqual(soft.update(0.6, 0.6, 1.0, True, 0.1, 0.0), 0.6)
+    self.assertFalse(soft.binding)
+
+  def test_firm_braking_passes_until_walking_pace(self):
+    for v, b in self.stop(NidecSoftStop(DT), 0.8, plan=-3.0):
+      if v >= 2.5:
+        self.assertAlmostEqual(b, 0.8)
+
+  def test_a_downhill_gets_more_brake_and_an_uphill_less(self):
+    level, down, up = (self.stop(NidecSoftStop(DT), 0.6, hill=h)[-1][1] for h in (0.0, -0.8, 0.4))
+    self.assertAlmostEqual(down - level, 0.8 / NIDEC_BRAKE_ACCEL_SCALE, places=3)
+    self.assertLess(up, level)
+    self.assertGreater(up, 0.0)
+
+  def test_a_car_that_does_not_stop_gets_more_brake(self):
+    soft, brake = NidecSoftStop(DT), 0.2
+    out = []
+    for _ in range(int(6.0 / DT)):
+      brake = soft.update(0.6, brake, 0.5, True, -2.0, 0.0)
+      out.append(brake)
+    self.assertAlmostEqual(out[int(1.5 / DT)], out[int(1.9 / DT)])
+    self.assertGreater(out[-1], out[int(1.9 / DT)] + 0.3)
+
+  def test_stopped_the_brake_holds_until_the_plan_is_to_go(self):
+    soft = NidecSoftStop(DT)
+    brake = soft.update(0.5, 0.2, 0.0, False, -0.5, 0.0)
+    self.assertAlmostEqual(brake, 0.2 + NIDEC_SOFT_STOP_STILL_RATE * self.STEP)  # creeps up
+    self.assertEqual(soft.update(0.05, 0.2, 0.0, False, -0.1, 0.0), 0.2)
+    self.assertEqual(soft.update(0.05, 0.2, 0.5, True, -0.1, 0.0), 0.2)  # rolling back reads as a speed
+    self.assertEqual(soft.update(0.0, 0.2, 0.0, False, 0.1, 0.0), 0.0)
+    self.assertFalse(soft.stopped)
+
+  def test_stopped_is_not_carried_into_the_next_drive(self):
+    soft = NidecSoftStop(DT)
+    soft.update(0.2, 0.2, 0.0, False, -0.5, 0.0)
+    self.assertTrue(soft.stopped)
+    self.assertEqual(soft.update(0.05, 0.2, 13.0, True, -0.2, 0.0), 0.05)
+    self.assertFalse(soft.stopped)
+
+  def test_uphill_hold_comes_in_at_the_end_of_a_stop(self):
+    soft = NidecSoftStop(DT)
+    self.assertEqual([soft.hold_share(v, True) for v in (2.0, 0.9, 0.4, 0.0)], [0.0, 0.0, 1.0, 1.0])
+    self.assertEqual(soft.hold_share(0.4, False), 0.0)
+    soft.update(0.2, 0.2, 0.0, False, -0.5, 0.0)
+    self.assertEqual(soft.hold_share(0.5, False), 1.0)
+
+  def test_learners_wait_for_the_car_to_answer_the_request_again(self):
+    soft = NidecSoftStop(DT)
+    self.assertTrue(soft.learn_ok)
+    soft.update(0.6, 0.3, 1.0, True, -2.0, 0.0)
+    self.assertFalse(soft.learn_ok)
+    frames = 0
+    while not soft.learn_ok:
+      soft.update(0.05, 0.05, 1.0, True, -0.5, 0.0)
+      frames += 1
+    self.assertAlmostEqual(frames * DT, NIDEC_SOFT_STOP_LEARN_DELAY, delta=DT + 1e-9)
 
 
 class TestAccelValid(unittest.TestCase):
