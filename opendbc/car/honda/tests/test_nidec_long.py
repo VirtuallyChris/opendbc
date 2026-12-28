@@ -5,7 +5,7 @@ from collections import defaultdict
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.honda.interface import CarInterface
 from opendbc.car.honda.nidec_long import LEARNED_VERSION, NIDEC_GAS_BANDS, NIDEC_SPEED_BANDS, LearnedStore, NidecLongController
-from opendbc.car.honda.nidec_long_helpers import NIDEC_BRAKE_BANDS
+from opendbc.car.honda.nidec_long_helpers import NIDEC_BRAKE_ACCEL_SCALE, NIDEC_BRAKE_BANDS
 from opendbc.car.honda.values import CAR, CarControllerParams
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -161,6 +161,40 @@ class TestNidecLong:
 
     assert gas_after_release(1.5) == CarControllerParams.NIDEC_GAS_MAX
     assert gas_after_release(0.3) < CarControllerParams.NIDEC_GAS_MAX
+
+  def test_stopped_on_an_uphill_the_brake_holds_the_grade(self):
+    def held_brake(pitch, accel):
+      controller = make_controller()
+      CS = FakeCS()  # standing still
+      for i in range(200):
+        CC = structs.CarControl.new_message()
+        CC.enabled = CC.longActive = True
+        CC.orientationNED = [0.0, pitch, 0.0]
+        CC.actuators.accel = accel
+        CC.actuators.longControlState = LongCtrlState.pid
+        _, _, brake_cmd = controller.update(CC, CS, i, i % 2 == 0)
+        if brake_cmd is not None:
+          brake = brake_cmd[0] / CarControllerParams.NIDEC_BRAKE_MAX * NIDEC_BRAKE_ACCEL_SCALE
+      return brake
+
+    for grade in (0.05, 0.10, 0.15):
+      assert held_brake(math.atan(grade), -0.1) > 9.81 * grade
+      assert held_brake(math.atan(grade), 1.0) == 0.0  # a plan to go releases it
+
+  def test_rolling_back_does_not_take_the_launch_gas_away(self):
+    controller = make_controller()
+    CS = FakeCS()
+    gas = []
+    # wheel speeds have no sign: standing, rolling back, through zero, moving off
+    for i, v in enumerate([0.0] * 50 + [0.5] * 50 + [0.0] * 30 + [0.5] * 50):
+      CC = structs.CarControl.new_message()
+      CC.enabled = CC.longActive = True
+      CC.actuators.accel = 1.2
+      CC.actuators.longControlState = LongCtrlState.pid
+      CS.out.vEgo = CS.out.vEgoRaw = v
+      gas.append(controller.update(CC, CS, i, i % 2 == 0)[1])
+    assert controller.launch_active
+    assert min(gas[51:]) == gas[-1] > gas[40]
 
   def test_full_controller_engaged_outputs_are_capnp_types(self):
     # actuatorsOutput is a capnp builder: numpy floats from the controller crash card on the first engaged frame

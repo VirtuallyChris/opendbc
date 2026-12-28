@@ -319,6 +319,21 @@ NIDEC_WHEEL_SPEED_MIN = 0.1
 # s of continuous reading before aEgo is a measurement again
 NIDEC_ACCEL_SETTLE_TIME = 0.5
 
+# standing on an uphill: brake for the grade with this margin, reached at this rate (nominal m/s2 per second)
+NIDEC_UPHILL_HOLD_MARGIN = 1.25
+NIDEC_UPHILL_HOLD_RATE = 2.0
+
+
+def nidec_uphill_hold(brake: float, last: float, hill_accel: float, dt: float) -> float:
+  """Normalized wire brake that keeps a car stopped on an uphill from rolling back.
+
+  The brake request has the grade taken off it, which is right while the car rolls forward and the
+  hill helps it slow. Once it stands the same grade pulls it backwards, and after a gentle stop the
+  request left over is less than the grade. hill_accel is sin(pitch) * g, positive uphill.
+  """
+  hold = min(NIDEC_UPHILL_HOLD_MARGIN * max(hill_accel, 0.0) / NIDEC_BRAKE_ACCEL_SCALE, 1.0)
+  return max(brake, min(last + NIDEC_UPHILL_HOLD_RATE * dt / NIDEC_BRAKE_ACCEL_SCALE, hold))
+
 
 class NidecAccelValid:
   """Whether aEgo is a measurement of the car this frame.

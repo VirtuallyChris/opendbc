@@ -6,7 +6,8 @@ from opendbc.car.honda.nidec_long_helpers import NIDEC_ACCEL_SETTLE_TIME, NIDEC_
                                                 NIDEC_STOPPING_HOLD_RATE, NidecAccelValid, NidecBrakeCoast, NidecBrakeGain, nidec_band_weights, \
                                                 nidec_brake_coast_error, nidec_brake_floor, nidec_brake_gain_error, nidec_brake_guard, \
                                                 NIDEC_BRAKE_LOW_SPEED, nidec_brake_low_speed, nidec_brake_no_release, \
-                                                nidec_brake_scale, nidec_stopping_brake, nidec_stopping_hold
+                                                nidec_brake_scale, nidec_stopping_brake, nidec_stopping_hold, \
+                                                NIDEC_UPHILL_HOLD_RATE, nidec_uphill_hold
 
 DT = 0.02
 GAS_OFF = NIDEC_BRAKE_COAST_GAS_OFF_MIN
@@ -223,6 +224,26 @@ class TestStoppingBrake(unittest.TestCase):
       frames += 1
     self.assertLess(frames * DT, 0.5)
     self.assertLess(nidec_stopping_brake(1.0, brake, nidec_stopping_hold(0.0), DT) - brake, 2 * NIDEC_STOPPING_BRAKE_RATE * self.STEP)
+
+
+class TestUphillHold(unittest.TestCase):
+  STEP = NIDEC_UPHILL_HOLD_RATE * DT / NIDEC_BRAKE_ACCEL_SCALE
+
+  def test_nothing_on_the_flat_or_downhill(self):
+    self.assertEqual(nidec_uphill_hold(0.1, 0.1, 0.0, DT), 0.1)
+    self.assertEqual(nidec_uphill_hold(0.0, 0.0, -1.0, DT), 0.0)
+
+  def test_rises_at_the_rate_to_more_than_the_grade(self):
+    brake = nidec_uphill_hold(0.0, 0.0, 0.98, DT)
+    self.assertAlmostEqual(brake, self.STEP)
+    for _ in range(100):
+      brake = nidec_uphill_hold(0.0, brake, 0.98, DT)
+    self.assertGreater(brake * NIDEC_BRAKE_ACCEL_SCALE, 0.98)
+    self.assertLess(brake * NIDEC_BRAKE_ACCEL_SCALE, 1.5 * 0.98)
+
+  def test_never_below_the_request_nor_above_full(self):
+    self.assertEqual(nidec_uphill_hold(0.6, 0.2, 0.98, DT), 0.6)
+    self.assertEqual(nidec_uphill_hold(0.0, 1.0, 9.8, DT), 1.0)
 
 
 class TestAccelValid(unittest.TestCase):

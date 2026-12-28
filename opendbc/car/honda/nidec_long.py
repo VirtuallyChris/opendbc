@@ -34,7 +34,7 @@ from opendbc.car.honda.nidec_long_helpers import DelayLine, NIDEC_BRAKE_ACCEL_SC
                                                 nidec_brake_scale, nidec_launch_gas, nidec_launch_lead, \
                                                 nidec_plan_boost_trigger, nidec_set_speed_governed, \
                                                 nidec_speed_channel_pinned, nidec_speed_lead_mps, nidec_stopping_brake, \
-                                                nidec_stopping_hold
+                                                nidec_stopping_hold, nidec_uphill_hold, NIDEC_WHEEL_SPEED_MIN
 
 try:
   from openpilot.common.params import Params
@@ -566,9 +566,10 @@ class NidecLongController:
     self.new_accel = int(np.clip(self.new_accel, 0, min(prior_accel + max_increase, self.params.NIDEC_GAS_MAX)))
     if self.launch_active:
       # gas seed: the learned launch gas at once (stock jumps to 104-114 in one frame); once moving it
-      # follows the plan. The gas+brake guard keeps the wire at 0 while the brake is still on.
+      # follows the plan. The gas+brake guard keeps the wire at 0 while the brake is still on. Wheel speeds have
+      # no sign: a car that rolled back on a hill reads zero again on its way forward, and must keep its gas.
       launch_seed = self.gas_launch
-      if CS.out.vEgo > 0.1:
+      if self.launch_move_tick >= 0:
         launch_seed = nidec_launch_gas(float(actuators.accel), self.gas_launch, self.params.NIDEC_GAS_MAX)
       self.new_accel = int(min(launch_seed, self.params.NIDEC_GAS_MAX))
     self.average_factor_sens = (self.new_accel - self.prior_gas_average) + (1 - effective_average_factor) * self.average_factor_sens
@@ -792,6 +793,9 @@ class NidecLongController:
       apply_brake = nidec_stopping_brake(apply_brake * brakefactor, self.last_applied_brake,
                                          nidec_stopping_hold(hill_brake), 2 * DT_CTRL) / brakefactor
     wire_brake = min(apply_brake * brakefactor, 1.0)
+    # stopped (the wheel speeds read zero) without a plan to go: the grade must be held, not taken off the brake
+    if CC.longActive and (not CS.out.gasPressed) and (CS.out.vEgoRaw < NIDEC_WHEEL_SPEED_MIN) and (actuators.accel <= 0.0):
+      wire_brake = nidec_uphill_hold(wire_brake, self.last_applied_brake, hill_brake, 2 * DT_CTRL)
     if CC.longActive:
       wire_brake = nidec_brake_no_release(wire_brake, self.last_applied_brake, CS.out.vEgo, actuators.accel)
     self.last_applied_brake = wire_brake
