@@ -4,8 +4,8 @@ from collections import defaultdict
 
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.honda.interface import CarInterface
-from opendbc.car.honda.nidec_long import LEARNED_VERSION, NIDEC_GAS_BANDS, NIDEC_GAS_PID_REF_DELAY_S, NIDEC_SPEED_BANDS, \
-                                            LearnedStore, NidecLongController
+from opendbc.car.honda.nidec_long import LEARNED_VERSION, NIDEC_BREAK_WAIT_TICKS, NIDEC_GAS_BANDS, NIDEC_GAS_PID_REF_DELAY_S, \
+                                            NIDEC_LAUNCH_KICK_TICKS, NIDEC_SPEED_BANDS, LearnedStore, NidecLongController
 from opendbc.car.honda.nidec_long_helpers import NIDEC_BRAKE_ACCEL_SCALE, NIDEC_BRAKE_BANDS
 from opendbc.car.honda.values import CAR, CarControllerParams
 
@@ -247,7 +247,62 @@ class TestNidecLong:
       CS.out.vEgo = CS.out.vEgoRaw = v
       gas.append(controller.update(CC, CS, i, i % 2 == 0)[1])
     assert controller.launch_active
-    assert min(gas[51:]) == gas[-1] > gas[40]
+    assert min(gas) == CarControllerParams.NIDEC_GAS_MAX
+
+  @staticmethod
+  def launch(accel, speeds, plan=None, a_ego=0.0):
+    """Pull away from a stop with the car at the given speeds. Returns (PCM_SPEED lead, PCM_GAS) per tick."""
+    controller = make_controller()
+    controller.plan_sm = None  # the plan is set by hand
+    controller.plan_accels = None if plan is None else [plan] * 17
+    CS = FakeCS()
+    out = []
+    for i, v in enumerate(speeds):
+      CC = structs.CarControl.new_message()
+      CC.enabled = CC.longActive = True
+      CC.actuators.accel = accel
+      CC.actuators.longControlState = LongCtrlState.pid
+      CS.out.vEgo = CS.out.vEgoRaw = v
+      CS.out.aEgo = a_ego if v > 0.1 else 0.0
+      pcm_speed, pcm_gas, _ = controller.update(CC, CS, i, i % 2 == 0)
+      out.append((pcm_speed - v, pcm_gas))
+    assert controller.launch_active
+    return out
+
+  def test_the_launch_asks_for_what_the_plan_wants(self):
+    waiting = [0.0] * NIDEC_BREAK_WAIT_TICKS
+    leads = [self.launch(accel, waiting)[-1][0] for accel in (0.3, 0.6, 1.2)]
+    assert leads[0] < leads[1] < leads[2]
+    # near 1 / the servo's gain per m/s2, where it used to be 6 m/s for every plan
+    assert all(2.0 < lead / accel < 4.5 for lead, accel in zip(leads, (0.3, 0.6, 1.2), strict=True))
+
+  def test_the_launch_never_asks_for_full_speed(self):
+    assert max(lead for lead, _ in self.launch(1.5, [0.0] * 60 + [0.5] * 60)) < 15.0
+
+  def test_the_launch_kick_is_over_before_the_car_answers(self):
+    leads = [lead for lead, _ in self.launch(0.8, [0.0] * NIDEC_BREAK_WAIT_TICKS)]
+    assert leads[NIDEC_LAUNCH_KICK_TICKS // 2] > 1.5 * leads[-1]
+    assert max(leads[NIDEC_LAUNCH_KICK_TICKS + 5:]) < 1.01 * leads[-1]
+
+  def test_the_breakaway_lead_is_only_for_a_car_that_stays_put(self):
+    stuck = [lead for lead, _ in self.launch(0.8, [0.0] * 280)]
+    assert stuck[NIDEC_BREAK_WAIT_TICKS - 10] < 3.0 < 5.5 < stuck[-1]
+    moved = [lead for lead, _ in self.launch(0.8, [0.0] * 100 + [0.5] * 180)]
+    assert moved[-1] < 3.0
+
+  def test_waiting_for_the_car_does_not_grow_the_launch(self):
+    # actuators.accel above the plan is the plan correcting for a car that has not moved yet
+    waiting = [0.0] * 100
+    assert self.launch(1.5, waiting, plan=0.8)[-1] == self.launch(0.8, waiting, plan=0.8)[-1]
+    assert self.launch(1.5, waiting)[-1][0] > self.launch(0.8, waiting)[-1][0]  # no live plan: as asked
+    assert self.launch(0.5, waiting, plan=0.8)[-1] == self.launch(0.5, waiting)[-1]  # never raised
+
+  def test_the_launch_backs_off_when_the_car_pulls_too_hard(self):
+    speeds = [0.0] * 100 + [0.5] * 100
+    asked, hard = (self.launch(0.8, speeds, a_ego=a) for a in (0.8, 1.6))
+    assert hard[110] == asked[110]  # aEgo is not believed right after the first motion
+    assert hard[-1][0] < 0.8 * asked[-1][0]
+    assert hard[-1][0] > 0.0
 
   def test_full_controller_engaged_outputs_are_capnp_types(self):
     # actuatorsOutput is a capnp builder: numpy floats from the controller crash card on the first engaged frame

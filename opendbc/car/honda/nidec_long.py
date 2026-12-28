@@ -31,8 +31,7 @@ from opendbc.car.honda.nidec_long_helpers import DelayLine, NIDEC_BRAKE_ACCEL_SC
                                                 nidec_band_weights as band_weights, \
                                                 nidec_brake_coast_error, nidec_brake_floor, nidec_brake_gain_error, \
                                                 nidec_brake_guard, nidec_brake_low_speed, nidec_brake_no_release, \
-                                                nidec_brake_scale, nidec_launch_gas, nidec_launch_lead, \
-                                                nidec_plan_boost_trigger, nidec_set_speed_governed, \
+                                                nidec_brake_scale, nidec_launch_gas, nidec_plan_boost_trigger, nidec_set_speed_governed, \
                                                 nidec_speed_channel_pinned, nidec_speed_lead_mps, nidec_stopping_brake, \
                                                 nidec_stopping_hold, nidec_uphill_hold, NidecSoftStop, NIDEC_WHEEL_SPEED_MIN, \
                                                 NidecBrakeShaper, NIDEC_BRAKE_SHAPE_DELAY
@@ -120,13 +119,31 @@ NIDEC_GAS_LOOKAHEAD_MAX = 1.0  # m/s2
 NIDEC_GAS_PID_REF_DELAY_S = 1.2
 NIDEC_GAS_PID_SCALE = 0.35
 
+# Launch. The PCM answers ~1 s late, so nothing sent while the car is still standing can be corrected by watching the
+# car: a fixed 6 m/s breakaway lead, full gas and a plan that grows because the car hasn't moved yet all arrived at once,
+# and a 0.8 m/s2 plan got 1.5. So the launch asks for what the plan wants and no more:
+#   lead for the planned accel, times a scale learned from how the car answered its earlier launches;
+#   a kick right after the brake release, short enough that it only shortens the wait;
+#   the breakaway lead only for a car that still stands NIDEC_BREAK_WAIT_TICKS after the release (a hill), ramped in;
+#   less lead as soon as the car pulls harder than it was asked to NIDEC_GAS_PID_REF_DELAY_S ago. Never the brake:
+#   gas is zero with any brake, and the PCM would start its delay over.
+NIDEC_LAUNCH_KICK = 1.8
+NIDEC_LAUNCH_KICK_TICKS = 30
+NIDEC_BREAK_WAIT_TICKS = 120
+NIDEC_BREAK_RAMP_TICKS = 100
+NIDEC_LAUNCH_OVER_KP = 0.5
+NIDEC_LAUNCH_BLIND_TICKS = 30  # after the first motion aEgo is the speed filter answering a wheel speed sensor edge
+NIDEC_LAUNCH_LEARN = 0.2  # scale change per launch for each m/s2 of error
+NIDEC_LAUNCH_SCALE_MIN = 0.5
+NIDEC_LAUNCH_SCALE_MAX = 2.0
+
 DEFAULTS = {
   "average_factor": 0.5,   # PCM one-pole smoothing of PCM_GAS, as modeled by the feedforward
   "car_gas_scale": 0.3,    # applied pedal (CAR_GAS) per PCM_GAS
   "creep_factor": 1.0,
   "wind_factor": 1.0,
   "sat_accel": NIDEC_SAT_ACCEL_DEFAULT,
-  "launch_dv": 2.8,        # m/s; stock launches at 9.99 kph
+  "launch_scale": 1.0,     # launch lead over the lead the speed channel would send
   "launch_gas": 110.0,     # PCM_GAS; stock 104-114
   "launch_dv_break": 6.0,  # m/s, breakaway lead until first motion
   "brake_gain_seed": 0.4,  # upstream's single brake gain
@@ -351,9 +368,9 @@ class NidecLongController:
     self.a_ego_filt = 0.0
 
     # launch governor: owns standstill -> moving with stock-shaped commands (small dv step, immediate gas
-    # seed, SET_ME_X01 power flag). Both parameters learn once per launch from direct measurements and are
-    # bracketed from both sides, so neither can run away.
-    self.dv_launch = get("launch_dv", DEFAULTS["launch_dv"])
+    # seed, SET_ME_X01 power flag). The parameters learn once per launch from direct measurements and are
+    # bracketed from both sides, so none can run away.
+    self.launch_scale = get("launch_scale", DEFAULTS["launch_scale"])
     self.gas_launch = get("launch_gas", DEFAULTS["launch_gas"])
     if self.gas_launch < LAUNCH_GAS_MIN:
       self.gas_launch = DEFAULTS["launch_gas"]
@@ -367,6 +384,7 @@ class NidecLongController:
     self.launch_err_sum = 0.0
     self.launch_err_n = 0
     self.launch_ceiling_ticks = 0
+    self.launch_recovery_ticks = 0  # 2 s after a launch window: the car is still answering it
 
     # gas-channel recovery window: opened at driver-gas override release, launch window exit, openpilot
     # brake release and engage while rolling. The wire restarts from a dead state there (the gas+brake
@@ -386,7 +404,7 @@ class NidecLongController:
       "creep_factor": self.creep_factor,
       "wind_factor": float(self.windfactor),
       "sat_accel": self.sat_accel,
-      "launch_dv": self.dv_launch,
+      "launch_scale": self.launch_scale,
       "launch_gas": self.gas_launch,
       "launch_dv_break": self.dv_break,
       "brake_gain": dict(self.brake_gain.values),
@@ -419,12 +437,46 @@ class NidecLongController:
     ahead = np.interp(NIDEC_GAS_LOOKAHEAD_S, PLAN_T_IDXS, self.plan_accels)
     return float(np.clip(ahead - now, -NIDEC_GAS_LOOKAHEAD_MAX, NIDEC_GAS_LOOKAHEAD_MAX))
 
+  def _gas_request(self, accel):
+    """The accel to ask the gas side for: actuators.accel, but no more than the plan during a launch.
+
+    While the car waits for the PCM the plan falls behind and actuators.accel grows to catch up. The cap fades out
+    over the launch recovery window. Only ever lowers a positive request, and does nothing without a live plan."""
+    if self.plan_accels is None or accel <= 0.0:
+      return accel
+    plan = max(float(np.interp(self.CP.longitudinalActuatorDelay, PLAN_T_IDXS, self.plan_accels)), 0.0)
+    trim = 1.0 if self.launch_active else self.launch_recovery_ticks / GAS_RECOVERY_TICKS
+    return accel - trim * max(accel - plan, 0.0)
+
+  def _launch_lead(self, general_lead):
+    """PCM_SPEED lead (m/s) in the launch window, from the speed channel's lead for the plan."""
+    lead = general_lead * self.launch_scale
+    if self.launch_release_tick < 0:
+      return lead
+    since_release = self.launch_ticks - self.launch_release_tick
+    if since_release < NIDEC_LAUNCH_KICK_TICKS:
+      lead *= NIDEC_LAUNCH_KICK
+    if self.launch_move_tick < 0:
+      stuck = float(np.clip((since_release - NIDEC_BREAK_WAIT_TICKS) / NIDEC_BREAK_RAMP_TICKS, 0.0, 1.0))
+      lead += stuck * max(self.dv_break - lead, 0.0)
+    return lead
+
+  def _launch_measurable(self):
+    return self.launch_move_tick >= 0 and self.launch_ticks - self.launch_move_tick > NIDEC_LAUNCH_BLIND_TICKS
+
+  def _launch_overshoot(self, a_ego, gas_ref):
+    """Accel (m/s2) to take off the request because the car pulls harder out of a launch than it was asked to."""
+    if self.launch_recovery_ticks == 0 and not (self.launch_active and self._launch_measurable()):
+      return 0.0
+    return NIDEC_LAUNCH_OVER_KP * max(a_ego - max(gas_ref, 0.0), 0.0)
+
   def update(self, CC, CS, frame, send_brake):
     """One 100 Hz step. Returns (pcm_speed, pcm_gas, brake_cmd); brake_cmd is (apply_brake, pump_on,
     pcm_override) on brake frames (send_brake), else None."""
     actuators = CC.actuators
     self._update_plan()
     self.gas_lookahead = self._gas_lookahead() if CC.longActive else 0.0
+    accel_req = self._gas_request(float(actuators.accel)) if CC.longActive else 0.0
 
     if len(CC.orientationNED) == 3:
       self.pitch = CC.orientationNED[1]
@@ -437,7 +489,7 @@ class NidecLongController:
     # not engaged: no command is being answered, so the delayed reference starts at the car's own accel
     if CC.longActive:
       accel_delayed = self.plan_accel_delay.push(float(actuators.accel))
-      gas_ref = self.gas_ref_delay.push(float(actuators.accel) + self.gas_lookahead)
+      gas_ref = self.gas_ref_delay.push(accel_req + self.gas_lookahead)
     else:
       self.plan_accel_delay.reset(float(CS.out.aEgo))
       self.gas_ref_delay.reset(float(CS.out.aEgo))
@@ -463,7 +515,7 @@ class NidecLongController:
         # hand an offset to the brake at window exit
         if actuators.accel >= 1e-5 and (CS.out.vEgo < 1.0 or self.launch_active):
           self.nidec_pid_factor = self.nidec_pid.i = max(old_i, self.nidec_pid.i)
-        self.accel = float(actuators.accel + self.nidec_pid_factor)
+        self.accel = float(accel_req + self.nidec_pid_factor)
         if actuators.accel > 0.0:
           # The integral may take the gas away but never brake while the plan accelerates. The PCM answers ~1 s
           # late, so after an overshoot the integral is still pushing down when the car is already slowing: on the
@@ -494,7 +546,7 @@ class NidecLongController:
           self.gas_factors_before_gasmax = dict(self.gas_factors)
           self.windfactor_before_gasmax = self.windfactor
       else:
-        self.accel = float(actuators.accel + self.nidec_pid_factor)
+        self.accel = float(accel_req + self.nidec_pid_factor)
         adjust_accel = self.accel + hill_brake
 
       if (CS.out.brakePressed or CS.out.gasPressed or CS.out.vEgo < 1e-5) and (self.nidec_pid.i <= 0.01):
@@ -522,7 +574,7 @@ class NidecLongController:
 
     wind_brake_ms2 = np.interp(CS.out.vEgo, [0.0, 13.4, 22.4, 31.3, 40.2], [0.000, 0.049, 0.136, 0.267, 0.441])
 
-    self._update_launch(CC, CS)
+    self._update_launch(CC, CS, gas_ref, hill_brake)
 
     # *** gas: PCM_SPEED lead and PCM_GAS cap ***
     max_accel = np.interp(CS.out.vEgo, self.params.NIDEC_MAX_ACCEL_BP, self.params.NIDEC_MAX_ACCEL_V)
@@ -531,6 +583,7 @@ class NidecLongController:
     sf_eff = sum(w * self.speed_factors[band] for band, w in speed_w.items())
     alpha_eff = sum(w * self.speed_alphas[band] for band, w in speed_w.items())
     gas_accel = 0.0
+    over = self._launch_overshoot(CS.out.aEgo, gas_ref)
     if not CC.longActive:
       if CC.enabled and CS.out.gasPressed and CS.car_gas_available:
         # driver-gas override: mirror the applied pedal on the wire like stock does, instead of zero. Zero
@@ -543,13 +596,10 @@ class NidecLongController:
         pcm_accel = 0
     else:
       if self.launch_active:
-        # stock-shaped launch lead: the breakaway lead until first motion, then the learned launch lead
-        if CS.out.vEgo > 0.1:
-          speed_lead = nidec_launch_lead(float(actuators.accel), self.dv_launch, nidec_speed_lead_mps(sf_eff, float(self.accel), alpha_eff))
-        else:
-          speed_lead = self.dv_break
+        launch_accel = max(accel_req + self.gas_lookahead - over, 0.0)
+        speed_lead = self._launch_lead(nidec_speed_lead_mps(sf_eff, launch_accel, alpha_eff))
       else:
-        speed_lead = nidec_speed_lead_mps(sf_eff, float(self.accel) + self.gas_lookahead, alpha_eff)
+        speed_lead = nidec_speed_lead_mps(sf_eff, float(self.accel) + self.gas_lookahead - over, alpha_eff)
       pcm_speed = float(np.clip(CS.out.vEgo + speed_lead, 0.0, 100.0))
       gas_accel = adjust_accel + self.gas_lookahead + wind_brake_ms2 * self.windfactor
       gf_eff = sum(w * self.gas_factors[band] for band, w in gas_w.items())
@@ -570,12 +620,10 @@ class NidecLongController:
     self.new_accel = int((pcm_accel - self.prior_gas_average * (1 - effective_average_factor)) / effective_average_factor)
     self.new_accel = int(np.clip(self.new_accel, 0, min(prior_accel + max_increase, self.params.NIDEC_GAS_MAX)))
     if self.launch_active:
-      # gas seed: the learned launch gas at once (stock jumps to 104-114 in one frame); once moving it
-      # follows the plan. The gas+brake guard keeps the wire at 0 while the brake is still on. Wheel speeds have
+      # gas seed: the learned launch gas at once (stock jumps to 104-114 in one frame), more for a
+      # strong plan. The gas+brake guard keeps the wire at 0 while the brake is still on. Wheel speeds have
       # no sign: a car that rolled back on a hill reads zero again on its way forward, and must keep its gas.
-      launch_seed = self.gas_launch
-      if self.launch_move_tick >= 0:
-        launch_seed = nidec_launch_gas(float(actuators.accel), self.gas_launch, self.params.NIDEC_GAS_MAX)
+      launch_seed = nidec_launch_gas(accel_req + self.gas_lookahead, self.gas_launch, self.params.NIDEC_GAS_MAX)
       self.new_accel = int(min(launch_seed, self.params.NIDEC_GAS_MAX))
     self.average_factor_sens = (self.new_accel - self.prior_gas_average) + (1 - effective_average_factor) * self.average_factor_sens
     self.prior_gas_average = self.prior_gas_average * (1 - effective_average_factor) + (self.new_accel * effective_average_factor)
@@ -603,7 +651,7 @@ class NidecLongController:
     self.pcm_accel = pcm_accel
     return pcm_speed, self.new_accel, brake_cmd
 
-  def _update_launch(self, CC, CS):
+  def _update_launch(self, CC, CS, gas_ref, hill_brake):
     """Launch window: engaged standstill with a positive plan, until moving (>1.5 m/s) or 3 s. Measurements
     are collected per tick; the learners update once at a clean exit (driver input or a negative plan
     aborts and learns nothing)."""
@@ -631,8 +679,8 @@ class NidecLongController:
         # wheel speed quantization)
         self.launch_lurch_sum += CS.out.aEgo - actuators.accel
         self.launch_lurch_n += 1
-      if self.launch_move_tick >= 0:
-        self.launch_err_sum += actuators.accel - CS.out.aEgo
+      if self._launch_measurable():
+        self.launch_err_sum += gas_ref - CS.out.aEgo
         self.launch_err_n += 1
         # ceiling binding: engine running and the applied pedal near the commanded seed
         if (CS.engine_rpm > 500) and (CS.car_gas >= 0.8 * self.car_gas_per_pcm_gas * self.gas_launch):
@@ -641,12 +689,12 @@ class NidecLongController:
       launch_done = (CS.out.vEgo > 1.5) or (self.launch_ticks >= 300)
       if launch_aborted or launch_done:
         if launch_done and not launch_aborted:
-          # dv_break: motion more than 0.6 s after brake release (or none 1 s after) grows it, sustained
+          # dv_break: motion more than 1.5 s after brake release (or none 2 s after) grows it, sustained
           # overshoot after breakaway shrinks it
           never_moved = (self.launch_move_tick < 0) and (self.launch_release_tick >= 0) and \
-                        (self.launch_ticks - self.launch_release_tick > 100)
+                        (self.launch_ticks - self.launch_release_tick > 200)
           launch_slow = never_moved or ((self.launch_move_tick >= 0) and (self.launch_release_tick >= 0) and
-                                        (self.launch_move_tick - self.launch_release_tick > 60))
+                                        (self.launch_move_tick - self.launch_release_tick > 150))
           if launch_slow:
             self.dv_break *= 1.05
           launch_lurch = (self.launch_lurch_sum / self.launch_lurch_n) if self.launch_lurch_n > 0 else 0.0
@@ -654,24 +702,24 @@ class NidecLongController:
             self.dv_break *= (1 - 0.05 * min(launch_lurch, 2.0))
           self.dv_break = float(np.clip(self.dv_break, 2.0, 12.0))
           # undershoot with the pedal riding the seed means more gas; without that evidence it belongs to
-          # the speed lead. Overshoot shrinks both slowly.
-          if self.launch_err_n > 50:
+          # the speed lead. Overshoot shrinks both. Not on a hill, where the grade is most of the error.
+          if self.launch_err_n > 50 and abs(hill_brake) < 0.3:
             launch_err = self.launch_err_sum / self.launch_err_n
-            if launch_err > 0.15:
-              if self.launch_ceiling_ticks > 0.5 * self.launch_err_n:
-                self.gas_launch *= 1.03
-              else:
-                self.dv_launch *= 1.03
-            elif launch_err < -0.15:
-              self.gas_launch *= 0.99
-              self.dv_launch *= 0.99
+            if launch_err > 0.15 and self.launch_ceiling_ticks > 0.5 * self.launch_err_n:
+              self.gas_launch *= 1.03
+            else:
+              self.launch_scale *= 1 + NIDEC_LAUNCH_LEARN * float(np.clip(launch_err, -0.5, 0.5))
+              if launch_err < -0.15:
+                self.gas_launch *= 0.99
             self.gas_launch = float(np.clip(self.gas_launch, LAUNCH_GAS_MIN, self.params.NIDEC_GAS_MAX))
-            self.dv_launch = float(np.clip(self.dv_launch, 1.0, 8.0))
+            self.launch_scale = float(np.clip(self.launch_scale, NIDEC_LAUNCH_SCALE_MIN, NIDEC_LAUNCH_SCALE_MAX))
         self.launch_active = False
         if launch_done and not launch_aborted:
           self.gas_recovery_ticks = GAS_RECOVERY_TICKS
+          self.launch_recovery_ticks = GAS_RECOVERY_TICKS
 
     self.gas_recovery_ticks = max(self.gas_recovery_ticks - 1, 0)
+    self.launch_recovery_ticks = max(self.launch_recovery_ticks - 1, 0)
     # driver-gas override release
     if CC.enabled and self.gas_pressed_prev and (not CS.out.gasPressed):
       self.gas_recovery_ticks = GAS_RECOVERY_TICKS
@@ -845,9 +893,11 @@ class NidecLongController:
        (apply_brake > self.apply_brake_last) or self.plan_accel_negative:
       self.nidec_gas_boost = False
     # upstream mdx-pedaltest puts the boost on the wire while the brake is still on; here the no gas with
-    # brake guard wins, so the boost starts the frame the brake is released. Only for launches that want full
-    # gas anyway: on a gentle one (stop-and-go) it overshoots the plan and the brake comes back on, over and over
-    if self.nidec_gas_boost and apply_brake == 0 and self.accel + self.gas_lookahead >= NIDEC_LAUNCH_GAS_FULL_ACCEL:
+    # brake guard wins, so the boost starts the frame the brake is released. Only when the plan wants full
+    # gas anyway: on a gentle one (stop-and-go) it overshoots the plan and the brake comes back on, over and over.
+    # Never in a launch window, which has its own gas
+    if self.nidec_gas_boost and apply_brake == 0 and (not self.launch_active) and \
+       self.accel + self.gas_lookahead >= NIDEC_LAUNCH_GAS_FULL_ACCEL:
       self.new_accel = self.params.NIDEC_GAS_MAX
       if pcm_speed > 0:
         pcm_speed = 100.0
