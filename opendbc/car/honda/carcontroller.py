@@ -53,7 +53,7 @@ class NidecAngleSteer:
     override = self.update_override(CS.out.steeringTorque)
     lat_active = CC.latActive and CS.eps_angle_active and not override
     v_ego_raw = max(CS.out.vEgoRaw, 1)
-    if not self.steering:
+    if not self.steering or CS.steer_resync:
       # start from where the wheel is. In a turn harder than the limits allow, wait for the driver to come out of it
       self.apply_angle_last = float(np.clip(CS.out.steeringAngleDeg, -NidecAngleParams.ANGLE_LIMITS.STEER_ANGLE_MAX,
                                             NidecAngleParams.ANGLE_LIMITS.STEER_ANGLE_MAX))
@@ -116,6 +116,8 @@ class CarController(CarControllerBase):
     # mirror the safety limits for modified EPS firmware, so commands are never blocked
     if self.nidec_steer_limits:
       steer_max = round(float(np.interp(CS.out.vEgo, *NidecSteerLimits.STEER_MAX_LOOKUP)))
+      if CS.steer_resync:
+        self.apply_torque_last = 0
       # driver torque in CAN reference (positive when steering right)
       apply_torque = apply_driver_steer_torque_limits(apply_torque, self.apply_torque_last, -CS.out.steeringTorque,
                                                       NidecSteerLimits, steer_max)

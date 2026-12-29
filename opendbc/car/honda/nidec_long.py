@@ -129,7 +129,8 @@ NIDEC_GAS_PID_SCALE = 0.35
 #   what the integral added to a weak brake is dropped at the release, it says nothing about the gas;
 #   brakes that bite harder than the learners expect are eased by up to this share of the request. The learners only add
 #   brake (NIDEC_BRAKE_GAIN_MIN), and with the gas side's 0.2 m/s2 limit the car stopped at 3.4 m/s2 for a plan of 2.5.
-#   It fades out before the stop: brake eased there comes back as a firmer last moment (1.0 -> 1.5 m/s2 on a 15% grade).
+#   Nothing is eased anew right before the stop: that comes back as a firmer last moment (1.0 -> 1.5 m/s2 on a 15% grade).
+#   What is eased by then stays: taking it back pressed the brake a second time at 4 m/s (0.94 -> 1.24 m/s2).
 NIDEC_BRAKE_EASE_SHARE = 0.35
 NIDEC_BRAKE_EASE_BP = [2., 4.]  # m/s
 NIDEC_PID_POS_LIMIT = 0.2  # m/s2, the most the integral adds to the plan otherwise
@@ -268,14 +269,18 @@ class LearnedStore:
         self._params, data = None, None
     self.data = data if isinstance(data, dict) and data.get("version") == LEARNED_VERSION else {}
 
+  @staticmethod
+  def _usable(value) -> bool:
+    return isinstance(value, (int, float)) and math.isfinite(value)  # JSON takes NaN, the controller would crash on it
+
   def get(self, key, default):
     value = self.data.get(key)
-    return float(default) if not isinstance(value, (int, float)) else float(value)
+    return float(value) if self._usable(value) else float(default)
 
   def get_bands(self, key, bands, seed):
     values = self.data.get(key)
     values = values if isinstance(values, dict) else {}
-    return {band: float(values[band]) if isinstance(values.get(band), (int, float)) else float(seed(band, speed))
+    return {band: float(values[band]) if self._usable(values.get(band)) else float(seed(band, speed))
             for band, speed in bands}
 
   def save(self, values):
@@ -332,6 +337,7 @@ class NidecLongController:
                                    neg_limit=self.params.NIDEC_ACCEL_MIN)
     self.nidec_pid.reset()
     self.nidec_pid_factor = 0.0
+    self.brake_ease_share = 0.0
 
     # Both brake-side integrators read the accel the brake delivers now against the command it is
     # answering, CP.longitudinalActuatorDelay and the shaper's delay ago. plan_accel_delay runs every tick (nidec_pid),
@@ -537,8 +543,13 @@ class NidecLongController:
           pid_accel_ref = min(accel_delayed, max(gas_ref, 0.0))
         else:
           pid_accel_ref = gas_ref
-        ease_share = float(np.interp(CS.out.vEgo, NIDEC_BRAKE_EASE_BP, [0., NIDEC_BRAKE_EASE_SHARE])) if braking else 0.0
-        self.nidec_pid.pos_limit = max(NIDEC_PID_POS_LIMIT, -ease_share * accel_req)
+        if braking:
+          eased = max(self.nidec_pid.i, 0.0) / max(-accel_req, 0.1)
+          self.brake_ease_share = max(float(np.interp(CS.out.vEgo, NIDEC_BRAKE_EASE_BP, [0., NIDEC_BRAKE_EASE_SHARE])),
+                                      min(self.brake_ease_share, eased))
+        else:
+          self.brake_ease_share = 0.0
+        self.nidec_pid.pos_limit = max(NIDEC_PID_POS_LIMIT, -self.brake_ease_share * accel_req)
         # no error where aEgo is the speed filter answering a wheel speed sensor edge (see NidecAccelValid)
         pid_error = pid_accel_ref - CS.out.aEgo if (accel_valid or actuators.accel >= 1e-5) else 0.0
         if not self.soft_stop.learn_ok:

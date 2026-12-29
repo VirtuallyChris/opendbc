@@ -9,7 +9,7 @@ from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.values import CAR, DBC, STEER_THRESHOLD, HONDA_BOSCH, HONDA_BOSCH_ALT_RADAR, HONDA_BOSCH_CANFD, \
                                                  HONDA_NIDEC_ALT_SCM_MESSAGES, HONDA_BOSCH_RADARLESS, \
                                                  HondaFlags, CruiseButtons, CruiseSettings, GearShifter, CarControllerParams, \
-                                                 NidecAngleParams
+                                                 HondaSafetyFlags, NidecAngleParams, NidecSteerLimits
 from opendbc.car.interfaces import CarStateBase
 
 TransmissionType = structs.CarParams.TransmissionType
@@ -21,6 +21,8 @@ SETTINGS_BUTTONS_DICT = {CruiseSettings.DISTANCE: ButtonType.gapAdjustCruise, Cr
 
 
 class CarState(CarStateBase):
+  PANDA_BLOCKED_BUS_OFFSET = 192  # CAN_REJECTED_BUS_OFFSET in openpilot's pandad
+
   def __init__(self, CP):
     super().__init__(CP)
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
@@ -52,6 +54,13 @@ class CarState(CarStateBase):
     self.eps_angle_active = False
     self.angle_mode_requested_frames = 0  # counted by the car controller
 
+    # modified EPS firmware: steering messages the panda blocked
+    self.nidec_steer_limits = bool(CP.safetyConfigs[-1].safetyParam & HondaSafetyFlags.NIDEC_STEER_LIMITS) if CP.safetyConfigs else False
+    self.steer_resync = False  # the car controller starts over
+    self.steer_resync_frames = 0
+    self.steer_blocked = 0
+    self.steer_blocked_fault = False
+
     # Nidec longitudinal (nidec_long.py): low-speed snap workaround, set by the car controller
     self.long_active = False
     self.plan_accel = 0.0
@@ -64,6 +73,23 @@ class CarState(CarStateBase):
     # When available we use cp.vl["CAR_SPEED"]["ROUGH_CAR_SPEED_2"] to populate vEgoCluster
     # However, on cars without a digital speedometer this is not always present (HRV, FIT, CRV 2016, ILX and RDX)
     self.dash_speed_seen = False
+
+  def update_steer_blocked(self, cp_blocked) -> bool:
+    # only messages that asked for steering, the panda also blocks everything while the car starts
+    blocked = int(sum(cp_blocked.vl_all["STEERING_CONTROL"]["STEER_TORQUE_REQUEST"]))
+    self.steer_resync_frames = max(self.steer_resync_frames - 1, 0)
+    self.steer_resync = blocked > 0 and self.steer_resync_frames == 0
+    if self.steer_resync:
+      self.steer_resync_frames = NidecSteerLimits.RESYNC_FRAMES
+
+    # a few at a time are normal: when the driver takes over, the panda stops steering a little before openpilot
+    step = NidecSteerLimits.BLOCKED_COST * blocked if blocked else -1
+    self.steer_blocked = min(max(self.steer_blocked + step, 0), NidecSteerLimits.BLOCKED_FAULT)
+    if self.steer_blocked >= NidecSteerLimits.BLOCKED_FAULT:
+      self.steer_blocked_fault = True
+    elif self.steer_blocked == 0:
+      self.steer_blocked_fault = False
+    return self.steer_blocked_fault
 
   def update(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
@@ -137,6 +163,9 @@ class CarState(CarStateBase):
       self.eps_angle_active = bool(cp.vl["STEER_STATUS"]["ANGLE_MODE_ACTIVE"])
       # any other EPS would take the angle for a torque, so there is no steering without its confirmation
       ret.steerFaultTemporary |= not self.eps_angle_active and self.angle_mode_requested_frames > NidecAngleParams.CONFIRM_FRAMES
+
+    if self.nidec_steer_limits:
+      ret.steerFaultTemporary |= self.update_steer_blocked(can_parsers[Bus.loopback])
 
     # All Honda EPS cut off slightly above standstill, some much higher
     # Don't alert in the near-standstill range, but alert for per-vehicle configured minimums above that
@@ -273,5 +302,10 @@ class CarState(CarStateBase):
     }
     if CP.enableBsm:
       parsers[Bus.body] = CANParser(DBC[CP.carFingerprint][Bus.body], [], CanBus(CP).radar)
+    if self.nidec_steer_limits:
+      parsers[Bus.loopback] = CANParser(DBC[CP.carFingerprint][Bus.pt], [("STEERING_CONTROL", math.nan)],
+                                        CanBus(CP).lkas + self.PANDA_BLOCKED_BUS_OFFSET)
+      # only some of the messages are blocked, so their counter jumps
+      parsers[Bus.loopback].message_states[0xE4].ignore_counter = True
 
     return parsers

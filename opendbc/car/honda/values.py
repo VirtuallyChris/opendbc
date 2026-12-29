@@ -62,6 +62,12 @@ class NidecSteerLimits:
   STEER_DRIVER_MULTIPLIER = 5
   STEER_DRIVER_FACTOR = 1
 
+  # The panda sends back the messages it blocks. After one, its rate limits start over from zero, and so must openpilot, or one lost
+  # message would leave every later one blocked
+  RESYNC_FRAMES = 15  # messages that were already on their way still come back after that
+  BLOCKED_COST = 2  # against 1 per frame in which nothing came back
+  BLOCKED_FAULT = 60  # 0.3 s of nothing but blocked messages
+
 
 # Add extra tolerance for average banked road since safety doesn't have the roll
 AVERAGE_ROAD_ROLL = 0.06  # ~3.4 degrees, 6% superelevation. higher actual roll lowers lateral acceleration

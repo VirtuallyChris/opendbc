@@ -607,7 +607,7 @@ class TestHondaNidecAngleSafety(TestHondaNidecPcmSafety, common.AngleSteeringSaf
     """The car controller against the safety code, with a wheel that follows badly, a driver who interferes and speed noise"""
     rng = np.random.default_rng(self.FUZZ_SEED)
     CC = structs.CarControl()
-    CS = type("CS", (), {"out": structs.CarState(), "eps_angle_active": True, "angle_mode_requested_frames": 0})()
+    CS = type("CS", (), {"out": structs.CarState(), "eps_angle_active": True, "angle_mode_requested_frames": 0, "steer_resync": False})()
     for v_base in (0.4, 2., 5., 12., 25., 38.):
       steer = NidecAngleSteer(self.CP)
       wheel, desired, driver, steered, fresh = 0., 0., 0., 0, True

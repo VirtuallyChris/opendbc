@@ -362,6 +362,25 @@ class TestNidecLong:
       out = self.brake_and_release(lambda i: -2.5, lambda i: -3.5, frames=500, v_ego=v_ego)
       assert (max(i for _, i, _ in out) > NIDEC_PID_POS_LIMIT + 1e-6) == eased
 
+  def test_brake_that_was_eased_is_not_pressed_again_before_the_stop(self):
+    controller = make_controller()
+    CS = FakeCS()
+    brake = []
+    for i in range(500):
+      v_ego = max(9.0 - 0.02 * i, 1.0)
+      CS.out.vEgo = CS.out.vEgoRaw = v_ego
+      # 30% too strong until the integral has eased it, then as asked
+      CS.out.aEgo = -2.6 if controller.nidec_pid.i < 0.6 else -2.0
+      CC = structs.CarControl.new_message()
+      CC.enabled = CC.longActive = True
+      CC.actuators.accel = -2.0
+      CC.actuators.longControlState = LongCtrlState.pid
+      controller.update(CC, CS, i, i % 2 == 0)
+      if v_ego < 4.2:
+        brake.append(controller.accel)
+    assert max(brake) > -2.0 + 3 * NIDEC_PID_POS_LIMIT - 0.1  # it was eased
+    assert min(brake) > brake[0] - 0.05
+
   def test_gas_that_can_not_have_answered_yet_does_not_wind_up(self):
     # off the brake into a plan that speeds up: the gas needs its second, the car just rolls until then
     out = self.brake_and_release(lambda i: -1.0 if i < 300 else 1.0, lambda i: -1.0 if i < 330 else 0.0)
@@ -474,4 +493,10 @@ class TestNidecLong:
     assert store.get("sat_accel", -1.0) == learned["sat_accel"]
     # another version, or nothing stored, starts from the defaults
     store.data = {}
+    assert store.get("sat_accel", 0.9) == 0.9
+    # NaN and infinity get through JSON
+    store.data = {"version": LEARNED_VERSION, **json.loads('{"sat_accel": NaN}')}
+    for bad in (math.nan, math.inf, -math.inf, None, "1"):
+      store.data["gas_factor"] = {band: bad for band, _ in NIDEC_GAS_BANDS}
+      assert set(store.get_bands("gas_factor", NIDEC_GAS_BANDS, lambda band, speed: 1.0).values()) == {1.0}
     assert store.get("sat_accel", 0.9) == 0.9
