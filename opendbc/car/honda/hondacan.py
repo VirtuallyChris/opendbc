@@ -114,7 +114,8 @@ def create_acc_commands(packer, CAN, enabled, active, accel, gas, stopping_count
   return commands
 
 
-def create_steering_control(packer, CAN, apply_torque, lkas_active, tja_control):
+def create_steering_control(packer, CAN, apply_torque, lkas_active, tja_control, angle_mode=False):
+  # angle mode: apply_torque is the target angle, and the EPS needs the bit in every message, also when not steering
   values = {
     "STEER_TORQUE": apply_torque if lkas_active else 0,
     "STEER_TORQUE_REQUEST": lkas_active,
@@ -122,6 +123,8 @@ def create_steering_control(packer, CAN, apply_torque, lkas_active, tja_control)
 
   if tja_control:
     values["STEER_DOWN_TO_ZERO"] = lkas_active
+  if angle_mode:
+    values["ANGLE_MODE"] = 1
 
   return packer.make_can_msg("STEERING_CONTROL", CAN.lkas, values)
 

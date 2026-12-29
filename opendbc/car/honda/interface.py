@@ -226,6 +226,14 @@ class CarInterface(CarInterfaceBase):
     return ret
 
   @staticmethod
+  def enable_nidec_angle(CP):
+    """Steer by angle. Only for the Civic with civic-nidec-eps v6 firmware: any other EPS takes the angle for a torque, so
+    the car controller and the panda also wait for the EPS to report that its angle mode is on."""
+    assert CP.carFingerprint == CAR.HONDA_CIVIC
+    CP.steerControlType = structs.CarParams.SteerControlType.angle
+    CP.safetyConfigs[-1].safetyParam |= HondaSafetyFlags.NIDEC_ANGLE.value
+
+  @staticmethod
   def init(CP, can_recv, can_send, communication_control=None):
     if CP.carFingerprint in (HONDA_BOSCH - HONDA_BOSCH_RADARLESS) and CP.openpilotLongitudinalControl:
       # 0x80 silences response

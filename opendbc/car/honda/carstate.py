@@ -8,7 +8,8 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.values import CAR, DBC, STEER_THRESHOLD, HONDA_BOSCH, HONDA_BOSCH_ALT_RADAR, HONDA_BOSCH_CANFD, \
                                                  HONDA_NIDEC_ALT_SCM_MESSAGES, HONDA_BOSCH_RADARLESS, \
-                                                 HondaFlags, CruiseButtons, CruiseSettings, GearShifter, CarControllerParams
+                                                 HondaFlags, CruiseButtons, CruiseSettings, GearShifter, CarControllerParams, \
+                                                 NidecAngleParams
 from opendbc.car.interfaces import CarStateBase
 
 TransmissionType = structs.CarParams.TransmissionType
@@ -45,6 +46,11 @@ class CarState(CarStateBase):
     self.dynamic_v_cruise_units = self.CP.carFingerprint in (HONDA_BOSCH_RADARLESS | HONDA_BOSCH_ALT_RADAR | HONDA_BOSCH_CANFD)
     self.cruise_setting = 0
     self.v_cruise_pcm_prev = 0
+
+    # civic-nidec-eps v6 firmware: the EPS confirms that it takes angles
+    self.angle_mode = CP.steerControlType == structs.CarParams.SteerControlType.angle
+    self.eps_angle_active = False
+    self.angle_mode_requested_frames = 0  # counted by the car controller
 
     # Nidec longitudinal (nidec_long.py): low-speed snap workaround, set by the car controller
     self.long_active = False
@@ -126,6 +132,11 @@ class CarState(CarStateBase):
       # NO_TORQUE_ALERT_2 can be caused by bump or steering nudge from driver
       # FIXME: the stock camera stops steering on NO_TORQUE_ALERT_1
       ret.steerFaultTemporary = steer_status not in ("NORMAL", "LOW_SPEED_LOCKOUT", "NO_TORQUE_ALERT_2")
+
+    if self.angle_mode:
+      self.eps_angle_active = bool(cp.vl["STEER_STATUS"]["ANGLE_MODE_ACTIVE"])
+      # any other EPS would take the angle for a torque, so there is no steering without its confirmation
+      ret.steerFaultTemporary |= not self.eps_angle_active and self.angle_mode_requested_frames > NidecAngleParams.CONFIRM_FRAMES
 
     # All Honda EPS cut off slightly above standstill, some much higher
     # Don't alert in the near-standstill range, but alert for per-vehicle configured minimums above that

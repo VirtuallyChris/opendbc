@@ -1,8 +1,9 @@
 from dataclasses import dataclass, field
 from enum import Enum, IntFlag
 
-from opendbc.car import Bus, CarSpecs, DbcDict, PlatformConfig, Platforms, structs, uds
+from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, Bus, CarSpecs, DbcDict, PlatformConfig, Platforms, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.lateral import AngleSteeringLimits, ISO_LATERAL_ACCEL
 from opendbc.car.docs_definitions import CarFootnote, CarHarness, CarDocs, CarParts, Column
 from opendbc.car.fw_query_definitions import FwQueryConfig, Request, StdQueries, p16
 
@@ -62,6 +63,34 @@ class NidecSteerLimits:
   STEER_DRIVER_FACTOR = 1
 
 
+# Add extra tolerance for average banked road since safety doesn't have the roll
+AVERAGE_ROAD_ROLL = 0.06  # ~3.4 degrees, 6% superelevation. higher actual roll lowers lateral acceleration
+
+
+class NidecAngleParams:
+  """The EPS closes the loop on a steering angle (civic-nidec-eps v6). Same limits as Tesla: lateral accel and jerk through a
+  vehicle model. Must match HONDA_NIDEC_ANGLE_LIMITS in opendbc/safety/modes/honda.h"""
+  ANGLE_LIMITS: AngleSteeringLimits = AngleSteeringLimits(
+    384,  # deg, the EPS follows no further
+    # a vehicle model instead, see carcontroller.py
+    ([], []),
+    ([], []),
+    MAX_LATERAL_ACCEL=ISO_LATERAL_ACCEL + (ACCELERATION_DUE_TO_GRAVITY * AVERAGE_ROAD_ROLL),  # ~3.6 m/s^2
+    MAX_LATERAL_JERK=3.0 + (ACCELERATION_DUE_TO_GRAVITY * AVERAGE_ROAD_ROLL),  # ~3.6 m/s^3
+    MAX_ANGLE_RATE=3,  # deg/10ms frame. The EPS turns the wheel at 200 deg/s, leave it room to catch up
+  )
+  STEER_STEP = 1  # 100 Hz
+  CONFIRM_FRAMES = 50  # the EPS answers the first request within 2
+
+  # Hands on the wheel, in STEER_TORQUE_SENSOR units. The EPS weakens from 1180 by itself, down to nothing at 3550. Past that it
+  # counts an angle against the driver as a fault, so let go of the wheel before. Not much before: in a tight turn the wheel's own
+  # inertia gets close to 3000 in the sim.
+  DRIVER_OVERRIDE = 3000
+  DRIVER_OVERRIDE_FRAMES = 3
+  DRIVER_RELEASED = 1200
+  DRIVER_RELEASED_FRAMES = 30
+
+
 class HondaSafetyFlags(IntFlag):
   ALT_BRAKE = 1
   BOSCH_LONG = 2
@@ -69,6 +98,7 @@ class HondaSafetyFlags(IntFlag):
   RADARLESS = 8
   BOSCH_CANFD = 16
   NIDEC_STEER_LIMITS = 32
+  NIDEC_ANGLE = 64
 
 
 class HondaFlags(IntFlag):

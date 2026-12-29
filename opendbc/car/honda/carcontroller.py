@@ -5,9 +5,10 @@ from opendbc.car import Bus, DT_CTRL, rate_limit, make_tester_present_msg, struc
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.nidec_long import NidecLongController
 from opendbc.car.honda.values import CAR, CruiseButtons, HONDA_BOSCH, HONDA_BOSCH_CANFD, HONDA_BOSCH_RADARLESS, \
-                                     HONDA_BOSCH_TJA_CONTROL, CarControllerParams, HondaSafetyFlags, NidecSteerLimits
+                                     HONDA_BOSCH_TJA_CONTROL, CarControllerParams, HondaSafetyFlags, NidecAngleParams, NidecSteerLimits
 from opendbc.car.interfaces import CarControllerBase
-from opendbc.car.lateral import apply_driver_steer_torque_limits
+from opendbc.car.lateral import apply_driver_steer_torque_limits, apply_steer_angle_limits_vm, get_max_angle_delta_vm, get_max_angle_vm
+from opendbc.car.vehicle_model import VehicleModel
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -27,6 +28,50 @@ def process_hud_alert(hud_alert):
   return alert_fcw, alert_steer_required
 
 
+class NidecAngleSteer:
+  """Target angle for an EPS that closes the loop itself (civic-nidec-eps v6)"""
+  def __init__(self, CP):
+    self.VM = VehicleModel(CP)  # CarParams values, the ones the safety limits use
+    self.apply_angle_last = 0.0
+    self.steering = False
+    self.override = False
+    self.override_frames = 0
+    self.released_frames = 0
+
+  def update_override(self, driver_torque: float) -> bool:
+    self.override_frames = self.override_frames + 1 if abs(driver_torque) > NidecAngleParams.DRIVER_OVERRIDE else 0
+    self.released_frames = self.released_frames + 1 if abs(driver_torque) < NidecAngleParams.DRIVER_RELEASED else 0
+    if self.override_frames >= NidecAngleParams.DRIVER_OVERRIDE_FRAMES:
+      self.override = True
+    elif self.released_frames >= NidecAngleParams.DRIVER_RELEASED_FRAMES:
+      self.override = False
+    return self.override
+
+  def update(self, CC, CS) -> tuple[bool, int]:
+    """(steer, target angle in CAN units)"""
+    # Like Tesla's EPS, let go when the driver takes over and pick up from wherever the wheel is once they let go
+    override = self.update_override(CS.out.steeringTorque)
+    lat_active = CC.latActive and CS.eps_angle_active and not override
+    v_ego_raw = max(CS.out.vEgoRaw, 1)
+    if not self.steering:
+      # start from where the wheel is. In a turn harder than the limits allow, wait for the driver to come out of it
+      self.apply_angle_last = float(np.clip(CS.out.steeringAngleDeg, -NidecAngleParams.ANGLE_LIMITS.STEER_ANGLE_MAX,
+                                            NidecAngleParams.ANGLE_LIMITS.STEER_ANGLE_MAX))
+      lat_active = lat_active and abs(self.apply_angle_last) <= get_max_angle_vm(v_ego_raw, self.VM, NidecAngleParams)
+    self.steering = lat_active
+
+    apply_angle = apply_steer_angle_limits_vm(CC.actuators.steeringAngleDeg, self.apply_angle_last, v_ego_raw,
+                                              CS.out.steeringAngleDeg, lat_active, NidecAngleParams, self.VM)
+    if lat_active:
+      # the lateral accel limit moves with speed, don't jump along with it
+      max_delta = min(get_max_angle_delta_vm(v_ego_raw, self.VM, NidecAngleParams), NidecAngleParams.ANGLE_LIMITS.MAX_ANGLE_RATE)
+      apply_angle = rate_limit(apply_angle, self.apply_angle_last, -max_delta, max_delta)
+    self.apply_angle_last = float(apply_angle)
+    CS.angle_mode_requested_frames += 1
+    # STEER_ANGLE is 0.1 deg and positive when steering right
+    return lat_active, round(-10 * self.apply_angle_last) if lat_active else 0
+
+
 class CarController(CarControllerBase):
   def __init__(self, dbc_names, CP):
     super().__init__(dbc_names, CP)
@@ -36,6 +81,7 @@ class CarController(CarControllerBase):
     self.tja_control = CP.carFingerprint in HONDA_BOSCH_TJA_CONTROL
     self.nidec_steer_limits = bool(CP.safetyConfigs[-1].safetyParam & HondaSafetyFlags.NIDEC_STEER_LIMITS)
     self.apply_torque_last = 0
+    self.angle_steer = NidecAngleSteer(CP) if CP.safetyConfigs[-1].safetyParam & HondaSafetyFlags.NIDEC_ANGLE else None
     self.nidec_long = NidecLongController(CP, self.params) if CP.carFingerprint not in HONDA_BOSCH else None
     self.stopping_counter = 0
 
@@ -86,7 +132,11 @@ class CarController(CarControllerBase):
         can_sends.append(make_tester_present_msg(0x18DAB0F1, 1, suppress_response=True))
 
     # Send steering command.
-    can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_torque, CC.latActive, self.tja_control))
+    if self.angle_steer is not None:
+      steer_active, apply_angle = self.angle_steer.update(CC, CS)
+      can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_angle, steer_active, self.tja_control, angle_mode=True))
+    else:
+      can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_torque, CC.latActive, self.tja_control))
 
     # Nidec longitudinal: PCM_SPEED/PCM_GAS for ACC_HUD and the brake command (see nidec_long.py)
     pcm_speed, pcm_gas, brake_cmd = 0.0, 0, None
@@ -155,6 +205,8 @@ class CarController(CarControllerBase):
     new_actuators.brake = self.brake
     new_actuators.torque = self.last_torque
     new_actuators.torqueOutputCan = apply_torque
+    if self.angle_steer is not None:
+      new_actuators.steeringAngleDeg = self.angle_steer.apply_angle_last
 
     self.frame += 1
     return new_actuators, can_sends

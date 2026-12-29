@@ -2,11 +2,16 @@
 import unittest
 import numpy as np
 
-from opendbc.car.honda.values import HondaSafetyFlags
+from opendbc.car import structs
+from opendbc.car.honda.carcontroller import NidecAngleSteer
+from opendbc.car.honda.interface import CarInterface
+from opendbc.car.honda.values import CAR, HondaSafetyFlags, NidecAngleParams
+from opendbc.car.lateral import get_max_angle_delta_vm, get_max_angle_vm
+from opendbc.car.vehicle_model import VehicleModel
 from opendbc.safety.tests.libsafety import libsafety_py
 import opendbc.safety.tests.common as common
 from opendbc.car.structs import CarParams
-from opendbc.safety.tests.common import CANPackerSafety, MAX_WRONG_COUNTERS
+from opendbc.safety.tests.common import CANPackerSafety, MAX_SAMPLE_VALS, MAX_SPEED_DELTA, MAX_WRONG_COUNTERS, round_speed
 
 HONDA_N_COMMON_TX_MSGS = [[0xE4, 0], [0x194, 0], [0x1FA, 0], [0x30C, 0], [0x33D, 0]]
 
@@ -22,6 +27,7 @@ class Btn:
 #  * Nidec
 #    * normal (PCM-enable)
 #    * alt SCM messages  (PCM-enable)
+#    * modified EPS firmware, steering by torque or by angle
 #  * Bosch
 #    * Bosch with Longitudinal Support
 #  * Bosch Radarless
@@ -378,6 +384,256 @@ class TestHondaNidecSteerLimitsSafety(TestHondaNidecPcmSafety, common.DriverTorq
 
   def test_steer_safety_check(self):
     common.DriverTorqueSteeringSafetyTest.test_steer_safety_check(self)
+
+
+class TestHondaNidecAngleSafety(TestHondaNidecPcmSafety, common.AngleSteeringSafetyTest):
+  """
+    Covers the Honda Nidec safety mode with angle steering for modified EPS firmware.
+    Angles in here are positive to the right like on CAN, openpilot's are positive to the left.
+  """
+  STEER_ANGLE_MAX = 384  # deg
+  DEG_TO_CAN = 10
+  LATERAL_FREQUENCY = 100  # Hz
+
+  # lateral accel and jerk limits instead, tested below
+  ANGLE_RATE_BP = None
+  ANGLE_RATE_UP = None
+  ANGLE_RATE_DOWN = None
+
+  MAX_ANGLE_DELTA = 4.0  # deg per message, at any speed
+  MAX_DRIVER_TORQUE = 3300
+
+  cnt_angle_cmd = 0
+  cnt_steer_status = 0
+  cnt_angle_meas = 0
+
+  def setUp(self):
+    self.CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
+    CarInterface.enable_nidec_angle(self.CP)
+    self.VM = VehicleModel(self.CP)
+    self.packer = CANPackerSafety("honda_civic_touring_2016_can_generated")
+    self.safety = libsafety_py.libsafety
+    self.safety.set_safety_hooks(CarParams.SafetyModel.hondaNidec, self.CP.safetyConfigs[-1].safetyParam)
+    self.safety.init_tests()
+    self._rx_steer_status()
+
+  def _speed_msg(self, speed):
+    return super()._speed_msg(speed * 3.6)
+
+  def _wheel_speed_msg(self, speeds):
+    return self.packer.make_can_msg_safety("WHEEL_SPEEDS", 0, {f"WHEEL_SPEED_{w}": s * 3.6 for w, s in zip(("FL", "FR", "RL", "RR"), speeds, strict=True)})
+
+  def _angle_cmd_msg(self, angle, enabled, increment_timer=True, angle_mode=True):
+    if increment_timer:
+      self.safety.set_timer(self.cnt_angle_cmd * int(1e6 / self.LATERAL_FREQUENCY))
+      self.__class__.cnt_angle_cmd += 1
+    values = {"STEER_TORQUE": angle * self.DEG_TO_CAN, "STEER_TORQUE_REQUEST": enabled, "ANGLE_MODE": angle_mode}
+    return self.packer.make_can_msg_safety("STEERING_CONTROL", 0, values)
+
+  def _angle_meas_msg(self, angle):
+    values = {"STEER_ANGLE": -angle, "COUNTER": self.cnt_angle_meas % 4}
+    self.__class__.cnt_angle_meas += 1
+    return self.packer.make_can_msg_safety("STEERING_SENSORS", 0, values)
+
+  def _rx_steer_status(self, driver_torque=0, active=True, n=MAX_SAMPLE_VALS):
+    for _ in range(n):
+      values = {"STEER_TORQUE_SENSOR": -driver_torque, "ANGLE_MODE_ACTIVE": active, "COUNTER": self.cnt_steer_status % 4}
+      self.__class__.cnt_steer_status += 1
+      self.assertTrue(self._rx(self.packer.make_can_msg_safety("STEER_STATUS", 0, values)))
+
+  def _start_steering(self, angle):
+    """Steering, with the last target at angle"""
+    self.safety.set_controls_allowed(True)
+    self._reset_angle_measurement(0)
+    self.assertTrue(self._tx(self._angle_cmd_msg(0, False)))
+    self.assertTrue(self._tx(self._angle_cmd_msg(0, True)))
+    self.safety.set_desired_angle_last(round(angle * self.DEG_TO_CAN))
+
+  def _get_steer_cmd_angle_max(self, speed):
+    return get_max_angle_vm(max(speed, 1), self.VM, NidecAngleParams)
+
+  def test_angle_cmd_when_enabled(self):
+    pass  # lateral accel and jerk limits instead, below
+
+  def test_steer_safety_check(self):
+    self.safety.set_controls_allowed(False)
+    self.assertTrue(self._tx(self._angle_cmd_msg(0, False)))
+    self.assertFalse(self._tx(self._angle_cmd_msg(0, True)))
+    self.assertFalse(self._tx(self._angle_cmd_msg(1, False)))
+
+  def test_angle_cmd_when_disabled(self):
+    # Honda's EPS wants 0 while not steering, wherever the wheel is
+    for controls_allowed in (True, False):
+      for angle_meas in np.arange(-90, 91, 10):
+        self.safety.set_controls_allowed(controls_allowed)
+        self._reset_angle_measurement(angle_meas)
+        for angle_cmd in np.arange(-90, 91, 10):
+          self.assertEqual(angle_cmd == 0, self._tx(self._angle_cmd_msg(angle_cmd, False)))
+          self.assertEqual(controls_allowed and angle_cmd == angle_meas, self._tx(self._angle_cmd_msg(angle_cmd, True)))
+
+  def test_steering_starts_from_the_wheel(self):
+    # openpilot starts from the angle it last saw, which may be a few samples old
+    self._reset_speed_measurement(20)
+    delta = get_max_angle_delta_vm(20 - 1, self.VM, NidecAngleParams)
+    for sign in (-1, 1):
+      for angle, should_tx in ((10, True), (14, True), (14 + delta, True), (14 + delta + 0.3, False), (10 - delta - 0.3, False)):
+        self.safety.set_controls_allowed(True)
+        self.assertTrue(self._tx(self._angle_cmd_msg(0, False)))
+        self._reset_angle_measurement(10 * sign)
+        self._rx(self._angle_meas_msg(12 * sign))
+        self._rx(self._angle_meas_msg(14 * sign))
+        self.assertEqual(should_tx, self._tx(self._angle_cmd_msg(angle * sign, True)), f"{angle=} {sign=}")
+
+  def test_eps_has_to_confirm_angle_mode(self):
+    # any other EPS firmware would take the angle for a torque
+    self._start_steering(0)
+    for active in (False, True, False):
+      self._rx_steer_status(active=active, n=1)
+      self.assertEqual(active, self._tx(self._angle_cmd_msg(0, True)))
+      self.assertTrue(self._tx(self._angle_cmd_msg(0, False)))
+
+  def test_eps_confirmation_is_forgotten(self):
+    self._start_steering(0)
+    self.assertTrue(self._tx(self._angle_cmd_msg(0, True)))
+    self.safety.set_safety_hooks(CarParams.SafetyModel.hondaNidec, self.CP.safetyConfigs[-1].safetyParam)
+    self.safety.set_controls_allowed(True)
+    self.assertFalse(self._tx(self._angle_cmd_msg(0, True)))
+
+  def test_blocked_angles_dont_count(self):
+    # commands creep away while they're blocked: the first one through still has to start at the wheel
+    self._reset_speed_measurement(0)
+    self._start_steering(0)
+    self._rx_steer_status(active=False, n=1)
+    for angle in range(0, 21, 2):
+      self.assertFalse(self._tx(self._angle_cmd_msg(angle, True)))
+    self._rx_steer_status(n=1)
+    self.assertFalse(self._tx(self._angle_cmd_msg(22, True)))
+    self.assertTrue(self._tx(self._angle_cmd_msg(2, True)))
+
+  def test_start_beyond_the_angle_max(self):
+    # the wheel turns further than the EPS follows
+    self._reset_speed_measurement(0)
+    for sign in (-1, 1):
+      self.safety.set_controls_allowed(True)
+      self._reset_angle_measurement(450 * sign)
+      self.assertTrue(self._tx(self._angle_cmd_msg(0, False)))
+      self.assertFalse(self._tx(self._angle_cmd_msg(379 * sign, True)))
+      self.assertTrue(self._tx(self._angle_cmd_msg(383 * sign, True)))
+
+  def test_mode_bit(self):
+    for angle_mode in (False, True):
+      for enabled in (False, True):
+        self.safety.set_controls_allowed(True)
+        self.assertEqual(angle_mode, self._tx(self._angle_cmd_msg(0, enabled, angle_mode=angle_mode)))
+
+    # and never when steering by torque, with or without limits. The alt Nidecs have no angle mode
+    limits, alt, angle = HondaSafetyFlags.NIDEC_STEER_LIMITS, HondaSafetyFlags.NIDEC_ALT, HondaSafetyFlags.NIDEC_ANGLE
+    for param in (0, limits, limits | alt | angle):
+      self.safety.set_safety_hooks(CarParams.SafetyModel.hondaNidec, param)
+      self.safety.init_tests()
+      self.safety.set_controls_allowed(True)
+      self.assertTrue(self._tx(self._angle_cmd_msg(0, True, angle_mode=False)))
+      if param:
+        self.assertFalse(self._tx(self._angle_cmd_msg(0, True)))
+
+  def test_driver_override(self):
+    for torque in np.arange(-5100, 5101, 300):
+      self._rx_steer_status()
+      self._start_steering(0)
+      # a jolt is not a driver
+      self._rx_steer_status(torque, n=MAX_SAMPLE_VALS - 1)
+      self.assertTrue(self._tx(self._angle_cmd_msg(0, True)))
+      self._rx_steer_status(torque, n=1)
+      self.assertEqual(abs(torque) <= self.MAX_DRIVER_TORQUE, self._tx(self._angle_cmd_msg(0, True)))
+      self.assertTrue(self._tx(self._angle_cmd_msg(0, False)))
+
+  def test_lateral_accel_limit(self):
+    for speed in np.linspace(1, 40, 100):
+      speed = round_speed(round(speed * 360) / 360)
+      self._reset_speed_measurement(speed + 1)  # safety fudges the speed
+      limit = get_max_angle_vm(speed, self.VM, NidecAngleParams)
+      for sign in (-1, 1):
+        for angle, should_tx in ((limit, True), (limit + 0.25, False)):
+          angle_max = min(angle, self.STEER_ANGLE_MAX)
+          self._start_steering(angle_max * sign)
+          self.assertEqual(should_tx or angle > self.STEER_ANGLE_MAX, self._tx(self._angle_cmd_msg(angle_max * sign, True)), f"{speed=} {angle=}")
+
+  def test_steer_angle_max(self):
+    self._reset_speed_measurement(0)
+    for angle, should_tx in ((383.9, True), (384, True), (384.1, False)):
+      for sign in (-1, 1):
+        self._start_steering(384 * sign)
+        self.assertEqual(should_tx, self._tx(self._angle_cmd_msg(angle * sign, True)))
+
+  def test_lateral_jerk_limit(self):
+    for speed in np.linspace(1, 40, 100):
+      speed = round_speed(round(speed * 360) / 360)
+      self._reset_speed_measurement(speed + 1)
+      delta = min(get_max_angle_delta_vm(speed, self.VM, NidecAngleParams), self.MAX_ANGLE_DELTA)
+      for sign in (-1, 1):
+        for d, should_tx in ((0, True), (delta - 0.05, True), (delta + 0.25, False)):
+          self._start_steering(0)
+          self.assertEqual(should_tx, self._tx(self._angle_cmd_msg(d * sign, True)), f"up {speed=} {d=}")
+          self._start_steering(d * sign)
+          self.assertEqual(should_tx, self._tx(self._angle_cmd_msg(0, True)), f"down {speed=} {d=}")
+
+  def test_angle_violation(self):
+    for speed in (0., 1., 5., 10., 15., 50.):
+      self._reset_speed_measurement(speed)
+      self._start_steering(0)
+      for _ in range(20):
+        self.assertFalse(self._tx(self._angle_cmd_msg(max(self._get_steer_cmd_angle_max(speed), 5), True)))
+      self.assertTrue(self._tx(self._angle_cmd_msg(0, True)))
+
+  def test_speed_mismatch(self):
+    for speed in (0., 5., 20., 40.):
+      for delta in np.arange(-4, 4.1, 0.5):
+        self._reset_speed_measurement(speed)
+        self.safety.set_controls_allowed(True)
+        w = max(speed + delta, 0)
+        self._rx(self._wheel_speed_msg((w, w, w, w)))
+        if abs(abs(w - speed) - MAX_SPEED_DELTA) > 0.01:
+          self.assertEqual(abs(w - speed) < MAX_SPEED_DELTA, self.safety.get_controls_allowed(), f"{speed=} {w=}")
+    # every wheel counts
+    for i in range(4):
+      self._reset_speed_measurement(10)
+      self.safety.set_controls_allowed(True)
+      self._rx(self._wheel_speed_msg([10 + (12 if j == i else 0) for j in range(4)]))
+      self.assertFalse(self.safety.get_controls_allowed())
+
+  FUZZ_SEED = 0
+
+  def test_openpilot_is_never_blocked(self):
+    """The car controller against the safety code, with a wheel that follows badly, a driver who interferes and speed noise"""
+    rng = np.random.default_rng(self.FUZZ_SEED)
+    CC = structs.CarControl()
+    CS = type("CS", (), {"out": structs.CarState(), "eps_angle_active": True, "angle_mode_requested_frames": 0})()
+    for v_base in (0.4, 2., 5., 12., 25., 38.):
+      steer = NidecAngleSteer(self.CP)
+      wheel, desired, driver, steered, fresh = 0., 0., 0., 0, True
+      self.safety.set_controls_allowed(True)
+      self.assertTrue(self._tx(self._angle_cmd_msg(0, False)))
+      self._reset_angle_measurement(0)
+      self._reset_speed_measurement(v_base)
+      for i in range(3000):
+        v = v_base * (1 + 0.3 * float(np.sin(i / 300)))
+        if i % 40 == 0:
+          desired = rng.uniform(-1, 1) * min(1.3 * self._get_steer_cmd_angle_max(v), 500)
+          driver = float(rng.choice([0, 0, 0, 1000, 2500, 5000]) * rng.choice([-1, 1]))
+          CC.latActive = bool(rng.random() > 0.15)
+        wheel += float(np.clip((desired if steer.override_frames == 0 else -desired) - wheel, -3.5, 3.5))
+        # what is on the bus, then what openpilot has parsed of it: at times one frame less
+        fresh = i == 0 or not fresh or rng.random() > 0.2
+        if fresh:
+          CS.out.steeringAngleDeg, CS.out.vEgoRaw, CS.out.steeringTorque = -round(wheel, 1), v + rng.uniform(-0.5, 0.8), -driver
+        self._rx(self._angle_meas_msg(round(wheel, 1)))
+        self._rx(self._speed_msg(v))
+        self._rx_steer_status(driver, n=1)
+        CC.actuators.steeringAngleDeg = -desired
+        active, angle = steer.update(CC, CS)
+        steered += active
+        self.assertTrue(self._tx(self._angle_cmd_msg(angle / self.DEG_TO_CAN, active)), f"{i=} {v=} {angle=} {active=}")
+      self.assertGreater(steered, 500)
 
 
 class TestHondaNidecPcmAltSafety(TestHondaNidecPcmSafety):
