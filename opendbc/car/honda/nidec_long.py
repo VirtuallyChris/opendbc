@@ -102,6 +102,8 @@ NIDEC_SERVO_LAG_FRAMES = 90
 NIDEC_AEGO_FILTER_ALPHA = 0.05
 # 2 s at 100 Hz: gas-channel recovery window after the wire comes out of a dead state
 GAS_RECOVERY_TICKS = 200
+# after a brake release while rolling the car can't answer yet: the integral may not wind up on that (100 Hz ticks)
+NIDEC_TAP_HOLD_TICKS = 200
 
 # Gas-side plan lookahead. The PCM answers PCM_SPEED/PCM_GAS ~1 s late (Civic: 1.0-1.4 s from real drives), while
 # actuators.accel is the plan only CP.longitudinalActuatorDelay ahead (sized for the brake, which answers in 0.24 s).
@@ -132,7 +134,7 @@ NIDEC_LAUNCH_KICK = 1.8
 NIDEC_LAUNCH_KICK_TICKS = 30
 NIDEC_BREAK_WAIT_TICKS = 120
 NIDEC_BREAK_RAMP_TICKS = 100
-NIDEC_LAUNCH_OVER_KP = 0.5
+NIDEC_OVER_KP = 0.5
 NIDEC_LAUNCH_BLIND_TICKS = 30  # after the first motion aEgo is the speed filter answering a wheel speed sensor edge
 NIDEC_LAUNCH_LEARN = 0.2  # scale change per launch for each m/s2 of error
 NIDEC_LAUNCH_SCALE_MIN = 0.5
@@ -393,6 +395,7 @@ class NidecLongController:
     # brake release and engage while rolling. The wire restarts from a dead state there (the gas+brake
     # guard zeroes it for the whole brake period), so the rise clip opens up and the learners pause.
     self.gas_recovery_ticks = 0
+    self.tap_hold_ticks = 0
     self.gas_pressed_prev = False
     self.long_active_prev = False
 
@@ -473,11 +476,11 @@ class NidecLongController:
   def _launch_measurable(self):
     return self.launch_move_tick >= 0 and self.launch_ticks - self.launch_move_tick > NIDEC_LAUNCH_BLIND_TICKS
 
-  def _launch_overshoot(self, a_ego, gas_ref):
-    """Accel (m/s2) to take off the request because the car pulls harder out of a launch than it was asked to."""
-    if self.launch_recovery_ticks == 0 and not (self.launch_active and self._launch_measurable()):
+  def _overshoot(self, a_ego, gas_ref):
+    """Accel (m/s2) to take off the request because the car pulls harder than it was asked to."""
+    if self.apply_brake_last > 0 or (self.launch_active and not self._launch_measurable()):
       return 0.0
-    return NIDEC_LAUNCH_OVER_KP * max(a_ego - max(gas_ref, 0.0), 0.0)
+    return NIDEC_OVER_KP * max(a_ego - max(gas_ref, 0.0), 0.0)
 
   def update(self, CC, CS, frame, send_brake):
     """One 100 Hz step. Returns (pcm_speed, pcm_gas, brake_cmd); brake_cmd is (apply_brake, pump_on,
@@ -524,6 +527,8 @@ class NidecLongController:
         # hand an offset to the brake at window exit
         if actuators.accel >= 1e-5 and (CS.out.vEgo < 1.0 or self.launch_active):
           self.nidec_pid_factor = self.nidec_pid.i = max(old_i, self.nidec_pid.i)
+        elif not braking and self.tap_hold_ticks > 0 and hill_brake > NIDEC_TAP_DOWNHILL:
+          self.nidec_pid_factor = self.nidec_pid.i = min(old_i, self.nidec_pid.i)
         self.accel = float(accel_req + self.nidec_pid_factor)
         if actuators.accel > 0.0:
           # The integral may take the gas away but never brake while the plan accelerates. The PCM answers ~1 s
@@ -594,7 +599,7 @@ class NidecLongController:
     sf_eff = sum(w * self.speed_factors[band] for band, w in speed_w.items())
     alpha_eff = sum(w * self.speed_alphas[band] for band, w in speed_w.items())
     gas_accel = 0.0
-    over = self._launch_overshoot(CS.out.aEgo, gas_ref)
+    over = self._overshoot(CS.out.aEgo, gas_ref)
     if not CC.longActive:
       if CC.enabled and CS.out.gasPressed and CS.car_gas_available:
         # driver-gas override: mirror the applied pedal on the wire like stock does, instead of zero. Zero
@@ -733,6 +738,7 @@ class NidecLongController:
           self.launch_recovery_ticks = GAS_RECOVERY_TICKS
 
     self.gas_recovery_ticks = max(self.gas_recovery_ticks - 1, 0)
+    self.tap_hold_ticks = max(self.tap_hold_ticks - 1, 0)
     self.launch_recovery_ticks = max(self.launch_recovery_ticks - 1, 0)
     # driver-gas override release
     if CC.enabled and self.gas_pressed_prev and (not CS.out.gasPressed):
@@ -890,6 +896,7 @@ class NidecLongController:
     # openpilot brake release: the gas channel restarts from a dead state, like an override release
     if (self.apply_brake_last > 0) and (apply_brake == 0) and CC.longActive and (not self.launch_active):
       self.gas_recovery_ticks = GAS_RECOVERY_TICKS
+      self.tap_hold_ticks = NIDEC_TAP_HOLD_TICKS
       if CS.car_gas_available:  # nothing else shows when the throttle is open
         self.reopen.start()
 

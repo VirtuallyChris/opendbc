@@ -5,7 +5,7 @@ from collections import defaultdict
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.honda.interface import CarInterface
 from opendbc.car.honda.nidec_long import LEARNED_VERSION, NIDEC_BREAK_WAIT_TICKS, NIDEC_GAS_BANDS, NIDEC_GAS_PID_REF_DELAY_S, \
-                                            NIDEC_LAUNCH_KICK_TICKS, NIDEC_SPEED_BANDS, LearnedStore, NidecLongController
+                                            NIDEC_LAUNCH_KICK_TICKS, NIDEC_SPEED_BANDS, NIDEC_TAP_HOLD_TICKS, LearnedStore, NidecLongController
 from opendbc.car.honda.nidec_long_helpers import NIDEC_BRAKE_ACCEL_SCALE, NIDEC_BRAKE_BANDS, NIDEC_REOPEN_LEAD, NIDEC_REOPEN_S, NidecReopen, \
                                                     NidecTapRelease, nidec_throttle_needed
 from opendbc.car.honda.values import CAR, CarControllerParams
@@ -289,6 +289,38 @@ class TestNidecLong:
     assert reopen.update(0.5, 10.0, 0.0)
     assert not reopen.update(0.5, 10.0, need)
     assert not reopen.update(0.5, 10.0, 0.0)  # once per release
+
+  def test_waiting_for_the_throttle_after_a_tap_does_not_wind_up(self):
+    def integral_after_tap(pitch):
+      """The gas integral per frame from the end of a 1 s brake on, for a car that doesn't answer the gas."""
+      controller = make_controller()
+      CS = FakeCS()
+      CS.out.vEgo = CS.out.vEgoRaw = 7.0
+      out = []
+      for i in range(500):
+        CC = structs.CarControl.new_message()
+        CC.enabled = CC.longActive = True
+        CC.orientationNED = [0.0, pitch, 0.0]
+        CC.actuators.accel = -0.5 if i < 100 else 0.4
+        CC.actuators.longControlState = LongCtrlState.pid
+        CS.out.aEgo = -0.5 if i < 100 else 0.0
+        controller.update(CC, CS, i, i % 2 == 0)
+        if i >= 100 and controller.apply_brake_last == 0:
+          out.append(float(controller.nidec_pid.i))
+      return out
+
+    asked = round(NIDEC_GAS_PID_REF_DELAY_S / DT_CTRL) + 10  # from here on the car is compared with the 0.4
+    flat, downhill = integral_after_tap(0.0), integral_after_tap(-0.03)
+    assert flat[NIDEC_TAP_HOLD_TICKS - 10] <= flat[asked]
+    assert flat[-1] > flat[asked] + 0.1  # a car that still doesn't answer gets its correction
+    assert downhill[NIDEC_TAP_HOLD_TICKS - 10] > downhill[asked] + 0.05  # held there, the brake would come back
+
+  def test_the_gas_backs_off_whenever_the_car_pulls_too_hard(self):
+    controller = make_controller()
+    assert controller._overshoot(0.9, 0.4) > 0.0
+    assert controller._overshoot(0.4, 0.4) == controller._overshoot(-0.2, -0.5) == 0.0
+    controller.apply_brake_last = 10
+    assert controller._overshoot(0.9, 0.4) == 0.0
 
   def test_rolling_back_does_not_take_the_launch_gas_away(self):
     controller = make_controller()
