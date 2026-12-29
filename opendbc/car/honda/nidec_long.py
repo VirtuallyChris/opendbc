@@ -121,6 +121,18 @@ NIDEC_GAS_LOOKAHEAD_MAX = 1.0  # m/s2
 # starts to cost speed tracking.
 NIDEC_GAS_PID_REF_DELAY_S = 1.2
 NIDEC_GAS_PID_SCALE = 0.35
+# The brake answers at once, so nothing the gas side knows about its delay may reach it, and the other way around:
+#   a command sent with the brake on was answered long ago. Until the gas commands since the release are the ones being
+#   answered, the integral compares with the plan a brake delay ago. With the gas delay it still saw the brake command,
+#   took the coasting car for one that didn't slow enough and kept the gas shut (Civic sim: 0.7 m/s under the plan).
+#   No more than coasting though: gas for a plan that speeds up isn't there yet, and waiting for it wound up launches;
+#   what the integral added to a weak brake is dropped at the release, it says nothing about the gas;
+#   brakes that bite harder than the learners expect are eased by up to this share of the request. The learners only add
+#   brake (NIDEC_BRAKE_GAIN_MIN), and with the gas side's 0.2 m/s2 limit the car stopped at 3.4 m/s2 for a plan of 2.5.
+#   It fades out before the stop: brake eased there comes back as a firmer last moment (1.0 -> 1.5 m/s2 on a 15% grade).
+NIDEC_BRAKE_EASE_SHARE = 0.35
+NIDEC_BRAKE_EASE_BP = [2., 4.]  # m/s
+NIDEC_PID_POS_LIMIT = 0.2  # m/s2, the most the integral adds to the plan otherwise
 
 # Launch. The PCM answers ~1 s late, so nothing sent while the car is still standing can be corrected by watching the
 # car: a fixed 6 m/s breakaway lead, full gas and a plan that grows because the car hasn't moved yet all arrived at once,
@@ -316,7 +328,7 @@ class NidecLongController:
     self.nidec_pid = PIDController(k_p=([0,], [0,]),
                                    k_i=([0.01, 5., 35.], [1.2, 0.8, 0.5]),
                                    k_f=1,
-                                   pos_limit=0.2,
+                                   pos_limit=NIDEC_PID_POS_LIMIT,
                                    neg_limit=self.params.NIDEC_ACCEL_MIN)
     self.nidec_pid.reset()
     self.nidec_pid_factor = 0.0
@@ -328,6 +340,7 @@ class NidecLongController:
     brake_delay = CP.longitudinalActuatorDelay + NIDEC_BRAKE_SHAPE_DELAY
     self.plan_accel_delay = DelayLine(brake_delay, DT_CTRL)
     self.gas_ref_delay = DelayLine(NIDEC_GAS_PID_REF_DELAY_S, DT_CTRL)
+    self.gas_ref_braked = DelayLine(NIDEC_GAS_PID_REF_DELAY_S, DT_CTRL, False)  # whether the brake was on back then
     self.brake_cmd_delay = DelayLine(brake_delay, 2 * DT_CTRL, (0.0, 0.0, 0.0, False, False))
 
     self.windfactor = get("wind_factor", DEFAULTS["wind_factor"])
@@ -502,9 +515,11 @@ class NidecLongController:
     if CC.longActive:
       accel_delayed = self.plan_accel_delay.push(float(actuators.accel))
       gas_ref = self.gas_ref_delay.push(accel_req + self.gas_lookahead)
+      gas_ref_braked = self.gas_ref_braked.push(self.apply_brake_last > 0)
     else:
       self.plan_accel_delay.reset(float(CS.out.aEgo))
       self.gas_ref_delay.reset(float(CS.out.aEgo))
+      self.gas_ref_braked.reset(False)
       gas_ref = float(CS.out.aEgo)
       accel_delayed = float(CS.out.aEgo)
 
@@ -513,9 +528,17 @@ class NidecLongController:
       if (actuators.longControlState in (LongCtrlState.pid, LongCtrlState.stopping)) and \
          (CS.out.vEgo > 1e-5 or actuators.accel > 1e-5) and (not CS.out.stockAeb) and (not CS.out.gasPressed):
         old_i = self.nidec_pid.i
-        # aEgo answers the plan a brake delay ago while the brake is on, else the gas command a gas delay ago
+        # aEgo answers the plan a brake delay ago while the brake is on, else the gas command a gas delay ago, if
+        # there was one
         braking = self.apply_brake_last > 0
-        pid_accel_ref = accel_delayed if braking else gas_ref
+        if braking:
+          pid_accel_ref = accel_delayed
+        elif gas_ref_braked:
+          pid_accel_ref = min(accel_delayed, max(gas_ref, 0.0))
+        else:
+          pid_accel_ref = gas_ref
+        ease_share = float(np.interp(CS.out.vEgo, NIDEC_BRAKE_EASE_BP, [0., NIDEC_BRAKE_EASE_SHARE])) if braking else 0.0
+        self.nidec_pid.pos_limit = max(NIDEC_PID_POS_LIMIT, -ease_share * accel_req)
         # no error where aEgo is the speed filter answering a wheel speed sensor edge (see NidecAccelValid)
         pid_error = pid_accel_ref - CS.out.aEgo if (accel_valid or actuators.accel >= 1e-5) else 0.0
         if not self.soft_stop.learn_ok:
@@ -897,6 +920,7 @@ class NidecLongController:
     if (self.apply_brake_last > 0) and (apply_brake == 0) and CC.longActive and (not self.launch_active):
       self.gas_recovery_ticks = GAS_RECOVERY_TICKS
       self.tap_hold_ticks = NIDEC_TAP_HOLD_TICKS
+      self.nidec_pid.i = max(self.nidec_pid.i, 0.0)
       if CS.car_gas_available:  # nothing else shows when the throttle is open
         self.reopen.start()
 

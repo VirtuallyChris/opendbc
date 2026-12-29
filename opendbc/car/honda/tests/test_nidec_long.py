@@ -4,8 +4,9 @@ from collections import defaultdict
 
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.honda.interface import CarInterface
-from opendbc.car.honda.nidec_long import LEARNED_VERSION, NIDEC_BREAK_WAIT_TICKS, NIDEC_GAS_BANDS, NIDEC_GAS_PID_REF_DELAY_S, \
-                                            NIDEC_LAUNCH_KICK_TICKS, NIDEC_SPEED_BANDS, NIDEC_TAP_HOLD_TICKS, LearnedStore, NidecLongController
+from opendbc.car.honda.nidec_long import LEARNED_VERSION, NIDEC_BRAKE_EASE_SHARE, NIDEC_BREAK_WAIT_TICKS, NIDEC_GAS_BANDS, \
+                                            NIDEC_GAS_PID_REF_DELAY_S, NIDEC_LAUNCH_KICK_TICKS, NIDEC_PID_POS_LIMIT, NIDEC_SPEED_BANDS, \
+                                            NIDEC_TAP_HOLD_TICKS, LearnedStore, NidecLongController
 from opendbc.car.honda.nidec_long_helpers import NIDEC_BRAKE_ACCEL_SCALE, NIDEC_BRAKE_BANDS, NIDEC_REOPEN_LEAD, NIDEC_REOPEN_S, NidecReopen, \
                                                     NidecTapRelease, nidec_throttle_needed
 from opendbc.car.honda.values import CAR, CarControllerParams
@@ -314,6 +315,58 @@ class TestNidecLong:
     assert flat[NIDEC_TAP_HOLD_TICKS - 10] <= flat[asked]
     assert flat[-1] > flat[asked] + 0.1  # a car that still doesn't answer gets its correction
     assert downhill[NIDEC_TAP_HOLD_TICKS - 10] > downhill[asked] + 0.05  # held there, the brake would come back
+
+  @staticmethod
+  def brake_and_release(plan, a_ego, frames=700, v_ego=12.0):
+    """(applied brake, integral, request) per frame; plan and a_ego are functions of the frame."""
+    controller = make_controller()
+    CS = FakeCS()
+    CS.out.vEgo = CS.out.vEgoRaw = v_ego
+    out = []
+    for i in range(frames):
+      CC = structs.CarControl.new_message()
+      CC.enabled = CC.longActive = True
+      CC.actuators.accel = plan(i)
+      CC.actuators.longControlState = LongCtrlState.pid
+      CS.out.aEgo = a_ego(i)
+      controller.update(CC, CS, i, i % 2 == 0)
+      out.append((controller.apply_brake_last, float(controller.nidec_pid.i), controller.accel))
+    return out
+
+  def test_a_brake_command_is_not_taken_for_a_late_gas_command(self):
+    # the brake answered at once and is off, the car coasts below a plan of 0 until the gas answers. The gas delay ago
+    # openpilot asked for -1.5, but that was the brake: the car is not braking too little now
+    out = self.brake_and_release(lambda i: -1.5 if i < 300 else 0.0, lambda i: -1.5 if i < 330 else -0.3)
+    assert out[290][0] > 0
+    after = [x for x in out[330:] if x[0] == 0]
+    assert len(after) == len(out[330:])  # and it stays off
+    assert min(i for _, i, _ in after) > -0.02
+
+  def test_what_a_weak_brake_needed_is_not_left_to_the_gas(self):
+    out = self.brake_and_release(lambda i: -1.5 if i < 300 else 0.0, lambda i: -1.4 if i < 330 else -0.3)
+    assert out[290][1] < -0.1
+    released = next(k for k in range(300, len(out)) if out[k][0] == 0)
+    assert min(i for _, i, _ in out[released + 1:]) > -0.02
+
+  def test_brakes_that_bite_too_hard_are_eased_off(self):
+    exact, hard = (self.brake_and_release(lambda i: -2.5, lambda i, a=a: a, frames=500) for a in (-2.5, -3.5))
+    assert hard[-1][0] < 0.75 * exact[-1][0]
+    assert hard[-1][2] <= -2.5 * (1 - NIDEC_BRAKE_EASE_SHARE) + 1e-6  # but only so far
+    # and the gas side gets none of it
+    after = self.brake_and_release(lambda i: -2.5 if i < 300 else 0.0, lambda i: -3.5 if i < 310 else -0.3)
+    assert after[290][1] > 0.5
+    assert max(i for _, i, _ in after[360:]) <= NIDEC_PID_POS_LIMIT
+
+  def test_the_brake_is_not_eased_right_before_the_stop(self):
+    for v_ego, eased in ((1.5, False), (8.0, True)):
+      out = self.brake_and_release(lambda i: -2.5, lambda i: -3.5, frames=500, v_ego=v_ego)
+      assert (max(i for _, i, _ in out) > NIDEC_PID_POS_LIMIT + 1e-6) == eased
+
+  def test_gas_that_can_not_have_answered_yet_does_not_wind_up(self):
+    # off the brake into a plan that speeds up: the gas needs its second, the car just rolls until then
+    out = self.brake_and_release(lambda i: -1.0 if i < 300 else 1.0, lambda i: -1.0 if i < 330 else 0.0)
+    released = next(k for k in range(300, len(out)) if out[k][0] == 0)
+    assert max(i for _, i, _ in out[released:released + int(0.9 * NIDEC_GAS_PID_REF_DELAY_S / DT_CTRL)]) < 0.05
 
   def test_the_gas_backs_off_whenever_the_car_pulls_too_hard(self):
     controller = make_controller()
