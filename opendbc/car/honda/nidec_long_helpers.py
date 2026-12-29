@@ -418,53 +418,6 @@ class NidecReopen:
     return self.left > 0.0
 
 
-# Catching up after a start. The car answers the gas ~1.1 s late, so when the plan goes, from a stop or after a brake, the
-# car is behind it by that much accel before it moves at all, and a request equal to the plan never makes that up. What it
-# will be behind when the gas sent now arrives is known already, so the request is raised by that much and comes back
-# down before the car is there: the speed the gas under way will add is counted as made.
-NIDEC_CATCHUP_DELAY_S = 1.1  # from the gas command to the car's accel
-NIDEC_CATCHUP_TIME = 1.0  # s: make it up in this time
-NIDEC_CATCHUP_MAX = 0.6  # m/s2 on top of the plan
-NIDEC_CATCHUP_SHARE = 1.0  # and no more than this share of the plan
-NIDEC_CATCHUP_BACK = 0.5  # m/s2 off the plan when the car will be ahead
-NIDEC_CATCHUP_FORGET = 0.7  # s: the live plan partly makes up for the lag by itself
-NIDEC_CATCHUP_S = 6.0  # at most
-
-
-class NidecCatchUp:
-  """Extra accel (m/s2) for the gas side after a start, to make up for the time the car takes to answer.
-
-  It works out the speed the car will have once the gas already sent has arrived, next to the speed the plan wants by
-  then: more gas when the car will be behind, less when it will be ahead."""
-
-  def __init__(self, dt: float):
-    self.dt = dt
-    self.asked = deque([0.0] * round(NIDEC_CATCHUP_DELAY_S / dt), maxlen=round(NIDEC_CATCHUP_DELAY_S / dt))
-    self.stop()
-
-  def stop(self) -> None:
-    self.left = 0.0
-    self.push = 0.0
-
-  def start(self, v_ego: float) -> None:
-    self.left = NIDEC_CATCHUP_S
-    self.v_plan = v_ego
-    self.asked.extend([0.0] * len(self.asked))  # the throttle is shut: nothing is under way
-
-  def update(self, v_ego: float, asked: float, plan_now: float, plan_ahead: float, plan_dv: float) -> float:
-    """asked is the last accel the gas side was asked for, plan_now and plan_ahead are the planned accel now and when
-    the gas sent now arrives, plan_dv the speed the plan adds in between."""
-    if self.left <= 0.0:
-      return 0.0
-    self.left -= self.dt
-    self.asked.append(max(asked, 0.0))
-    self.v_plan += plan_now * self.dt
-    self.v_plan += (v_ego - self.v_plan) * self.dt / NIDEC_CATCHUP_FORGET
-    behind = self.v_plan + plan_dv - (v_ego + sum(self.asked) * self.dt)
-    self.push = min(max(behind / NIDEC_CATCHUP_TIME, -NIDEC_CATCHUP_BACK), NIDEC_CATCHUP_MAX, NIDEC_CATCHUP_SHARE * max(plan_ahead, 0.0))
-    return self.push
-
-
 # Soft landing: the last few km/h of a stop. The wire brake is capped at BASE + SLOPE * speed (nominal m/s2), so the
 # decel eases off as the car stops instead of ending in a jolt. At 0.3 m/s, where the wheel speeds stop reading, that is
 # the stopping hold.

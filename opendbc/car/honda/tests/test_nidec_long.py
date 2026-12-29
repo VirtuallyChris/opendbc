@@ -6,9 +6,8 @@ from opendbc.car import DT_CTRL, structs
 from opendbc.car.honda.interface import CarInterface
 from opendbc.car.honda.nidec_long import LEARNED_VERSION, NIDEC_BREAK_WAIT_TICKS, NIDEC_GAS_BANDS, NIDEC_GAS_PID_REF_DELAY_S, \
                                             NIDEC_LAUNCH_KICK_TICKS, NIDEC_SPEED_BANDS, NIDEC_TAP_HOLD_TICKS, LearnedStore, NidecLongController
-from opendbc.car.honda.nidec_long_helpers import NIDEC_BRAKE_ACCEL_SCALE, NIDEC_BRAKE_BANDS, NIDEC_CATCHUP_BACK, NIDEC_CATCHUP_DELAY_S, \
-                                                    NIDEC_CATCHUP_MAX, NIDEC_CATCHUP_S, NIDEC_REOPEN_LEAD, NIDEC_REOPEN_S, NidecCatchUp, \
-                                                    NidecReopen, NidecTapRelease, nidec_throttle_needed
+from opendbc.car.honda.nidec_long_helpers import NIDEC_BRAKE_ACCEL_SCALE, NIDEC_BRAKE_BANDS, NIDEC_REOPEN_LEAD, NIDEC_REOPEN_S, NidecReopen, \
+                                                    NidecTapRelease, nidec_throttle_needed
 from opendbc.car.honda.values import CAR, CarControllerParams
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
@@ -382,58 +381,9 @@ class TestNidecLong:
   def test_waiting_for_the_car_does_not_grow_the_launch(self):
     # actuators.accel above the plan is the plan correcting for a car that has not moved yet
     waiting = [0.0] * 100
-    over, as_planned = (self.launch(accel, waiting, plan=0.8)[-1] for accel in (1.5, 0.8))
-    assert abs(over[0] - as_planned[0]) < 0.05 and abs(over[1] - as_planned[1]) <= 1
+    assert self.launch(1.5, waiting, plan=0.8)[-1] == self.launch(0.8, waiting, plan=0.8)[-1]
     assert self.launch(1.5, waiting)[-1][0] > self.launch(0.8, waiting)[-1][0]  # no live plan: as asked
-    controller = make_controller()
-    controller.launch_active, controller.plan_accels = True, [0.8] * 17
-    assert controller._gas_request(0.5) == 0.5  # never raised
-
-  @staticmethod
-  def pull_away(plan, push):
-    """(speed, planned speed, push) per tick for a car that answers the gas NIDEC_CATCHUP_DELAY_S late."""
-    catch_up = NidecCatchUp(DT_CTRL)
-    catch_up.start(0.0)
-    under_way = [0.0] * round(NIDEC_CATCHUP_DELAY_S / DT_CTRL)
-    v = v_plan = asked = 0.0
-    out = []
-    for _ in range(round(NIDEC_CATCHUP_S / DT_CTRL) - 1):
-      extra = catch_up.update(v, asked, plan, plan, plan * NIDEC_CATCHUP_DELAY_S)
-      asked = plan + (extra if push else 0.0)
-      under_way.append(asked)
-      v += under_way.pop(0) * DT_CTRL
-      v_plan += plan * DT_CTRL
-      out.append((v, v_plan, extra))
-    return out
-
-  def test_the_time_the_car_waits_is_made_up(self):
-    for plan in (0.3, 0.6, 1.2):
-      without, with_push = self.pull_away(plan, False), self.pull_away(plan, True)
-      assert 0.0 < with_push[0][2] <= min(NIDEC_CATCHUP_MAX, plan)
-      behind = [out[-1][1] - out[-1][0] for out in (without, with_push)]
-      assert behind[1] < 0.85 * behind[0]
-      assert max(v - v_plan for v, v_plan, _ in with_push) < 0.01  # and not overdone
-      assert abs(with_push[-1][2]) < 0.1
-
-  def test_a_car_that_will_be_ahead_backs_off(self):
-    catch_up = NidecCatchUp(DT_CTRL)
-    catch_up.start(5.0)
-    pushes = [catch_up.update(5.0, 1.5, 0.3, 0.3, 0.33) for _ in range(150)]
-    assert pushes[0] > 0.0 > pushes[-1] >= -NIDEC_CATCHUP_BACK
-
-  def test_no_catching_up_without_a_start_or_a_plan_or_on_the_brake(self):
-    controller = make_controller()
-    controller.plan_accels = [0.8] * 17
-    assert controller._catch_up(5.0) == 0.0
-    controller.catch_up.start(5.0)
-    assert controller._catch_up(5.0) > 0.0
-    controller.apply_brake_last = 10
-    assert controller._catch_up(5.0) == 0.0
-    controller.apply_brake_last = 0
-    assert controller._catch_up(5.0) == 0.0  # it ends with the brake
-    controller.catch_up.start(5.0)
-    controller.plan_accels = None
-    assert controller._catch_up(5.0) == 0.0
+    assert self.launch(0.5, waiting, plan=0.8)[-1] == self.launch(0.5, waiting)[-1]  # never raised
 
   def test_the_launch_backs_off_when_the_car_pulls_too_hard(self):
     speeds = [0.0] * 100 + [0.5] * 100
