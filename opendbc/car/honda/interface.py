@@ -92,14 +92,14 @@ class CarInterface(CarInterfaceBase):
       # delayed plan (nidec_long.py), so longcontrol stays feedforward-only
       ret.longitudinalActuatorDelay = 0.25 # s
 
+    # Disable control if EPS mod detected
+    for fw in car_fw:
+      if fw.ecu == "eps" and b"," in fw.fwVersion:
+        ret.dashcamOnly = True
+
     if candidate == CAR.HONDA_CIVIC:
-      # modified EPS firmware (civic-nidec-eps v5) with torque control. The EPS regulates steering speed, and its output
-      # is steepest near center and flattens toward its 3500 cap. This map is the inverse of v5's static output curve, so
-      # openpilot's torque is ~linear in EPS output. The points are dense near center, where the curve bends most.
-      # Starting torque params are in torque_data/override.toml, refined live by torqued.
-      ret.lateralParams.torqueBP = [0, 40, 80, 120, 180, 260, 384, 768, 1152, 1536, 1920, 2304, 2688, 3072, 3456, 3840]
-      ret.lateralParams.torqueV = [0, 192, 310, 407, 527, 589, 677, 883, 1067, 1338, 1737, 2123, 2451, 2795, 3125, 3605]
-      CarInterfaceBase.configure_torque_tune(candidate, ret.lateralTuning)
+      ret.lateralParams.torqueBP, ret.lateralParams.torqueV = [[0, 2560], [0, 2560]]
+      ret.lateralTuning.pid.kpV, ret.lateralTuning.pid.kiV = [[1.1], [0.33]]
 
     elif candidate in (CAR.HONDA_CIVIC_BOSCH, CAR.HONDA_CIVIC_BOSCH_DIESEL):
       ret.lateralParams.torqueBP, ret.lateralParams.torqueV = [[0, 4096], [0, 4096]]  # TODO: determine if there is a dead zone at the top end
@@ -210,9 +210,6 @@ class CarInterface(CarInterfaceBase):
       ret.safetyConfigs[-1].safetyParam |= HondaSafetyFlags.RADARLESS.value
     if candidate in HONDA_BOSCH_CANFD:
       ret.safetyConfigs[-1].safetyParam |= HondaSafetyFlags.BOSCH_CANFD.value
-    # modified EPS firmware: enforce torque, rate and driver limits in safety
-    if candidate == CAR.HONDA_CIVIC:
-      ret.safetyConfigs[-1].safetyParam |= HondaSafetyFlags.NIDEC_STEER_LIMITS.value
 
     # min speed to enable ACC. if car can do stop and go, then set enabling speed
     # to a negative value, so it won't matter. Otherwise, add 0.5 mph margin to not

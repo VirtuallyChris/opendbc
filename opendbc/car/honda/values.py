@@ -51,24 +51,6 @@ class CarControllerParams:
     self.STEER_LOOKUP_V = [v * -1 for v in CP.lateralParams.torqueV][1:][::-1] + list(CP.lateralParams.torqueV)
 
 
-class NidecSteerLimits:
-  # Nidec with modified EPS firmware, in CAN units at 100 Hz.
-  # Must match HONDA_NIDEC_STEERING_LIMITS in opendbc/safety/modes/honda.h
-  STEER_MAX = 3840
-  STEER_MAX_LOOKUP = ([0., 11., 20.], [3840, 3840, 2560])  # m/s
-  STEER_DELTA_UP = 140
-  STEER_DELTA_DOWN = 140
-  STEER_DRIVER_ALLOWANCE = 400
-  STEER_DRIVER_MULTIPLIER = 5
-  STEER_DRIVER_FACTOR = 1
-
-  # The panda sends back the messages it blocks. After one, its rate limits start over from zero, and so must openpilot, or one lost
-  # message would leave every later one blocked
-  RESYNC_FRAMES = 15  # messages that were already on their way still come back after that
-  BLOCKED_COST = 2  # against 1 per frame in which nothing came back
-  BLOCKED_FAULT = 60  # 0.3 s of nothing but blocked messages
-
-
 # Add extra tolerance for average banked road since safety doesn't have the roll
 AVERAGE_ROAD_ROLL = 0.06  # ~3.4 degrees, 6% superelevation. higher actual roll lowers lateral acceleration
 
@@ -96,6 +78,12 @@ class NidecAngleParams:
   DRIVER_RELEASED = 1200
   DRIVER_RELEASED_FRAMES = 30
 
+  # The panda sends back the messages it blocks. After one, its limits start over from the wheel, and so must openpilot, or one lost
+  # message would leave every later one blocked
+  RESYNC_FRAMES = 15  # messages that were already on their way still come back after that
+  BLOCKED_COST = 2  # against 1 per frame in which nothing came back
+  BLOCKED_FAULT = 60  # 0.3 s of nothing but blocked messages
+
 
 class HondaSafetyFlags(IntFlag):
   ALT_BRAKE = 1
@@ -103,7 +91,6 @@ class HondaSafetyFlags(IntFlag):
   NIDEC_ALT = 4
   RADARLESS = 8
   BOSCH_CANFD = 16
-  NIDEC_STEER_LIMITS = 32
   NIDEC_ANGLE = 64
 
 

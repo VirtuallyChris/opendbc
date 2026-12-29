@@ -3,7 +3,7 @@ import pytest
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import Bus, structs
 from opendbc.car.honda.interface import CarInterface
-from opendbc.car.honda.values import CAR, DBC, HondaSafetyFlags, NidecAngleParams
+from opendbc.car.honda.values import CAR, DBC, NidecAngleParams
 
 DBC_NAME = DBC[CAR.HONDA_CIVIC][Bus.pt]
 
@@ -38,9 +38,9 @@ class Civic:
     return self.cmd
 
 
-def test_off_by_default():
+def test_off_is_upstream():
   c = Civic(angle=False)
-  assert not c.CI.CP.safetyConfigs[-1].safetyParam & HondaSafetyFlags.NIDEC_ANGLE
+  assert c.CI.CP.safetyConfigs[-1].safetyParam == 0
   assert c.CI.CP.steerControlType == structs.CarParams.SteerControlType.torque
   assert not c.step(10, n=100)["ANGLE_MODE"]
   assert not c.CS.steerFaultTemporary

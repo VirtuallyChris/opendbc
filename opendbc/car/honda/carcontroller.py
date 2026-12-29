@@ -5,9 +5,9 @@ from opendbc.car import Bus, DT_CTRL, rate_limit, make_tester_present_msg, struc
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.nidec_long import NidecLongController
 from opendbc.car.honda.values import CAR, CruiseButtons, HONDA_BOSCH, HONDA_BOSCH_CANFD, HONDA_BOSCH_RADARLESS, \
-                                     HONDA_BOSCH_TJA_CONTROL, CarControllerParams, HondaSafetyFlags, NidecAngleParams, NidecSteerLimits
+                                     HONDA_BOSCH_TJA_CONTROL, CarControllerParams, HondaSafetyFlags, NidecAngleParams
 from opendbc.car.interfaces import CarControllerBase
-from opendbc.car.lateral import apply_driver_steer_torque_limits, apply_steer_angle_limits_vm, get_max_angle_delta_vm, get_max_angle_vm
+from opendbc.car.lateral import apply_steer_angle_limits_vm, get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.vehicle_model import VehicleModel
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
@@ -79,8 +79,6 @@ class CarController(CarControllerBase):
     self.params = CarControllerParams(CP)
     self.CAN = hondacan.CanBus(CP)
     self.tja_control = CP.carFingerprint in HONDA_BOSCH_TJA_CONTROL
-    self.nidec_steer_limits = bool(CP.safetyConfigs[-1].safetyParam & HondaSafetyFlags.NIDEC_STEER_LIMITS)
-    self.apply_torque_last = 0
     self.angle_steer = NidecAngleSteer(CP) if CP.safetyConfigs[-1].safetyParam & HondaSafetyFlags.NIDEC_ANGLE else None
     self.nidec_long = NidecLongController(CP, self.params) if CP.carFingerprint not in HONDA_BOSCH else None
     self.stopping_counter = 0
@@ -112,18 +110,6 @@ class CarController(CarControllerBase):
     # steer torque is converted back to CAN reference (positive when steering right)
     apply_torque = int(np.interp(-limited_torque * self.params.STEER_MAX,
                                  self.params.STEER_LOOKUP_BP, self.params.STEER_LOOKUP_V))
-
-    # mirror the safety limits for modified EPS firmware, so commands are never blocked
-    if self.nidec_steer_limits:
-      steer_max = round(float(np.interp(CS.out.vEgo, *NidecSteerLimits.STEER_MAX_LOOKUP)))
-      if CS.steer_resync:
-        self.apply_torque_last = 0
-      # driver torque in CAN reference (positive when steering right)
-      apply_torque = apply_driver_steer_torque_limits(apply_torque, self.apply_torque_last, -CS.out.steeringTorque,
-                                                      NidecSteerLimits, steer_max)
-    if not CC.latActive:
-      apply_torque = 0
-    self.apply_torque_last = apply_torque
 
     # Send CAN commands
     can_sends = []

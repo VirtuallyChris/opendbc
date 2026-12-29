@@ -27,7 +27,7 @@ class Btn:
 #  * Nidec
 #    * normal (PCM-enable)
 #    * alt SCM messages  (PCM-enable)
-#    * modified EPS firmware, steering by torque or by angle
+#    * modified EPS firmware, steering by angle
 #  * Bosch
 #    * Bosch with Longitudinal Support
 #  * Bosch Radarless
@@ -347,45 +347,6 @@ class TestHondaNidecPcmSafety(HondaPcmEnableBase, TestHondaNidecSafetyBase):
     pass
 
 
-class TestHondaNidecSteerLimitsSafety(TestHondaNidecPcmSafety, common.DriverTorqueSteeringSafetyTest):
-  """
-    Covers the Honda Nidec safety mode with steering limits for modified EPS firmware
-  """
-  MAX_TORQUE_LOOKUP = [0, 11, 20], [3840, 3840, 2560]
-  DYNAMIC_MAX_TORQUE = True
-  MAX_RATE_UP = 140
-  MAX_RATE_DOWN = 140
-  MAX_RT_DELTA = 3780
-
-  DRIVER_TORQUE_ALLOWANCE = 400
-  DRIVER_TORQUE_FACTOR = 5
-
-  cnt_steer_status = 0
-
-  def setUp(self):
-    self.packer = CANPackerSafety("honda_civic_touring_2016_can_generated")
-    self.safety = libsafety_py.libsafety
-    self.safety.set_safety_hooks(CarParams.SafetyModel.hondaNidec, HondaSafetyFlags.NIDEC_STEER_LIMITS)
-    self.safety.init_tests()
-
-  def _speed_msg(self, speed):
-    # torque steering tests use m/s, XMISSION_SPEED is kph
-    return super()._speed_msg(speed * 3.6)
-
-  def _torque_cmd_msg(self, torque, steer_req=1):
-    values = {"STEER_TORQUE": torque, "STEER_TORQUE_REQUEST": steer_req}
-    return self.packer.make_can_msg_safety("STEERING_CONTROL", self.STEER_BUS, values)
-
-  def _torque_driver_msg(self, torque):
-    # STEER_TORQUE_SENSOR has a factor of -1, safety uses the raw value
-    values = {"STEER_TORQUE_SENSOR": -torque, "COUNTER": self.cnt_steer_status % 4}
-    self.__class__.cnt_steer_status += 1
-    return self.packer.make_can_msg_safety("STEER_STATUS", self.PT_BUS, values)
-
-  def test_steer_safety_check(self):
-    common.DriverTorqueSteeringSafetyTest.test_steer_safety_check(self)
-
-
 class TestHondaNidecAngleSafety(TestHondaNidecPcmSafety, common.AngleSteeringSafetyTest):
   """
     Covers the Honda Nidec safety mode with angle steering for modified EPS firmware.
@@ -526,15 +487,14 @@ class TestHondaNidecAngleSafety(TestHondaNidecPcmSafety, common.AngleSteeringSaf
         self.safety.set_controls_allowed(True)
         self.assertEqual(angle_mode, self._tx(self._angle_cmd_msg(0, enabled, angle_mode=angle_mode)))
 
-    # and never when steering by torque, with or without limits. The alt Nidecs have no angle mode
-    limits, alt, angle = HondaSafetyFlags.NIDEC_STEER_LIMITS, HondaSafetyFlags.NIDEC_ALT, HondaSafetyFlags.NIDEC_ANGLE
-    for param in (0, limits, limits | alt | angle):
+    # and never when steering by torque. The alt Nidecs have no angle mode
+    for param in (0, HondaSafetyFlags.NIDEC_ALT, HondaSafetyFlags.NIDEC_ALT | HondaSafetyFlags.NIDEC_ANGLE):
       self.safety.set_safety_hooks(CarParams.SafetyModel.hondaNidec, param)
       self.safety.init_tests()
       self.safety.set_controls_allowed(True)
       self.assertTrue(self._tx(self._angle_cmd_msg(0, True, angle_mode=False)))
-      if param:
-        self.assertFalse(self._tx(self._angle_cmd_msg(0, True)))
+      self.assertFalse(self._tx(self._angle_cmd_msg(0, True)))
+      self.assertFalse(self._tx(self._angle_cmd_msg(0, False)))
 
   def test_driver_override(self):
     for torque in np.arange(-5100, 5101, 300):

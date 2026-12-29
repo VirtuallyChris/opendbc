@@ -17,12 +17,9 @@
 #define HONDA_ALT_BRAKE_ADDR_CHECK(pt_bus)                                                                                              \
   {.msg = {{0x1BE, (pt_bus), 3, 50U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* BRAKE_MODULE */  \
 
-// Driver torque is required for steering limits on Nidec with modified EPS firmware
-#define HONDA_NIDEC_STEER_STATUS_RX_CHECK                                                                                               \
-  {.msg = {{0x18F, 0, 7, 100U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* STEER_STATUS */  \
-
-// Measured angle and a second speed for angle steering, which takes a modified EPS firmware
+// Driver torque, measured angle and a second speed for angle steering, which takes a modified EPS firmware
 #define HONDA_NIDEC_ANGLE_RX_CHECKS                                                                                                     \
+  {.msg = {{0x18F, 0, 7, 100U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* STEER_STATUS */  \
   {.msg = {{0x14A, 0, 8, 100U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* STEERING_SENSORS */  \
   {.msg = {{0x1D0, 0, 8, 50U, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* WHEEL_SPEEDS */  \
 
@@ -41,7 +38,6 @@ static bool honda_fwd_brake = false;
 static bool honda_bosch_long = false;
 static bool honda_bosch_radarless = false;
 static bool honda_bosch_canfd = false;
-static bool honda_nidec_steer_limits = false;  // torque, rate and driver limits for modified EPS firmware
 static bool honda_nidec_angle = false;         // modified EPS firmware that closes the loop on a steering angle
 static bool honda_nidec_angle_active = false;  // the EPS says it takes STEER_TORQUE as an angle
 static bool honda_nidec_angle_steering = false;
@@ -88,21 +84,17 @@ static void honda_rx_hook(const CANPacket_t *msg) {
   if (msg->addr == 0x158U) {
     vehicle_moving = msg->data[0] | msg->data[1];
 
-    if (honda_nidec_steer_limits && (msg->bus == pt_bus)) {
+    if (honda_nidec_angle && (msg->bus == pt_bus)) {
       // XMISSION_SPEED, 0.01 kph
       float speed = ((msg->data[0] << 8) | msg->data[1]) * 0.01 / 3.6;
       UPDATE_VEHICLE_SPEED(speed);
     }
   }
 
-  // sample driver torque, same sign convention as STEER_TORQUE (positive right)
-  if (honda_nidec_steer_limits && (msg->addr == 0x18FU) && (msg->bus == pt_bus)) {
-    int torque_driver_new = to_signed((msg->data[0] << 8) | msg->data[1], 16);
-    update_sample(&torque_driver, torque_driver_new);
-  }
-
   if (honda_nidec_angle && (msg->bus == pt_bus)) {
     if (msg->addr == 0x18FU) {
+      // positive right, like STEER_TORQUE
+      update_sample(&torque_driver, to_signed((msg->data[0] << 8) | msg->data[1], 16));
       honda_nidec_angle_active = GET_BIT(msg, 45U);
     }
 
@@ -274,23 +266,6 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
     .inactive_speed = 0,
   };
 
-  // Nidec with modified EPS firmware, which removes the stock EPS torque and filter limits.
-  // Must match NidecSteerLimits in opendbc/car/honda/values.py
-  const TorqueSteeringLimits HONDA_NIDEC_STEERING_LIMITS = {
-    .max_torque = 3840,
-    .dynamic_max_torque = true,
-    .max_torque_lookup = {
-      {0., 11., 20.},           // m/s
-      {3840., 3840., 2560.},
-    },
-    .max_rate_up = 140,         // per 10ms frame
-    .max_rate_down = 140,
-    .max_rt_delta = 3780,       // 27 frames per 250ms interval at max rate
-    .driver_torque_allowance = 400,
-    .driver_torque_multiplier = 5,
-    .type = TorqueDriverLimited,
-  };
-
   bool tx = true;
 
   unsigned int bus_pt = honda_get_pt_bus();
@@ -353,18 +328,9 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
 
   // STEER: safety check
   if ((msg->addr == 0xE4U) || (msg->addr == 0x194U)) {
-    if (honda_nidec_steer_limits && (msg->addr == 0xE4U)) {
-      // modified EPS firmware: torque, rate and driver limits, or an angle with its own
-      int desired_steer = to_signed((msg->data[0] << 8) | msg->data[1], 16);
-      bool steer_req = GET_BIT(msg, 23U);
-      bool violation;
-      if (honda_nidec_angle) {
-        violation = honda_nidec_angle_cmd_checks(desired_steer, steer_req);
-      } else {
-        violation = steer_torque_cmd_checks(desired_steer, steer_req, HONDA_NIDEC_STEERING_LIMITS);
-      }
-      // the bit that tells the EPS which of the two it is
-      if (violation || (GET_BIT(msg, 20U) != honda_nidec_angle)) {
+    if (honda_nidec_angle && (msg->addr == 0xE4U)) {
+      int desired_angle = to_signed((msg->data[0] << 8) | msg->data[1], 16);
+      if (honda_nidec_angle_cmd_checks(desired_angle, GET_BIT(msg, 23U))) {
         tx = false;
       }
     } else {
@@ -374,6 +340,11 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
           tx = false;
         }
       }
+    }
+
+    // the bit that tells a modified EPS firmware to take the torque as an angle
+    if ((honda_hw == HONDA_NIDEC) && (msg->addr == 0xE4U) && (GET_BIT(msg, 20U) != honda_nidec_angle)) {
+      tx = false;
     }
   }
 
@@ -411,7 +382,6 @@ static safety_config honda_nidec_init(uint16_t param) {
                                      {0x30C, 0, 8, .check_relay = true}, {0x33D, 0, 5, .check_relay = true}};
 
   const uint16_t HONDA_PARAM_NIDEC_ALT = 4;
-  const uint16_t HONDA_PARAM_NIDEC_STEER_LIMITS = 32;
   const uint16_t HONDA_PARAM_NIDEC_ANGLE = 64;
 
   honda_hw = HONDA_NIDEC;
@@ -426,8 +396,7 @@ static safety_config honda_nidec_init(uint16_t param) {
   safety_config ret;
 
   bool enable_nidec_alt = GET_FLAG(param, HONDA_PARAM_NIDEC_ALT);
-  honda_nidec_steer_limits = GET_FLAG(param, HONDA_PARAM_NIDEC_STEER_LIMITS);
-  honda_nidec_angle = honda_nidec_steer_limits && GET_FLAG(param, HONDA_PARAM_NIDEC_ANGLE) && !enable_nidec_alt;
+  honda_nidec_angle = GET_FLAG(param, HONDA_PARAM_NIDEC_ANGLE) && !enable_nidec_alt;
   honda_nidec_angle_active = false;
   honda_nidec_angle_steering = false;
 
@@ -443,19 +412,10 @@ static safety_config honda_nidec_init(uint16_t param) {
     static RxCheck honda_nidec_angle_rx_checks[] = {
       HONDA_COMMON_RX_CHECKS(0)
       {.msg = {{0x1FA, 2, 8, 50U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // BRAKE_COMMAND
-      HONDA_NIDEC_STEER_STATUS_RX_CHECK
       HONDA_NIDEC_ANGLE_RX_CHECKS
     };
 
     SET_RX_CHECKS(honda_nidec_angle_rx_checks, ret);
-  } else if (honda_nidec_steer_limits) {
-    static RxCheck honda_nidec_steer_limits_rx_checks[] = {
-      HONDA_COMMON_RX_CHECKS(0)
-      {.msg = {{0x1FA, 2, 8, 50U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // BRAKE_COMMAND
-      HONDA_NIDEC_STEER_STATUS_RX_CHECK
-    };
-
-    SET_RX_CHECKS(honda_nidec_steer_limits_rx_checks, ret);
   } else {
     // Nidec includes BRAKE_COMMAND
     static RxCheck honda_nidec_common_rx_checks[] = {
@@ -513,7 +473,6 @@ static safety_config honda_bosch_init(uint16_t param) {
   };
 
   honda_hw = HONDA_BOSCH;
-  honda_nidec_steer_limits = false;
   honda_nidec_angle = false;
   honda_brake_switch_prev = false;
   honda_bosch_radarless = GET_FLAG(param, HONDA_PARAM_RADARLESS);
