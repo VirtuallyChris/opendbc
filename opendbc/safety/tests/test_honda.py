@@ -3,9 +3,11 @@ import unittest
 import numpy as np
 from collections.abc import Callable
 
+from opendbc.can import CANPacker
 from opendbc.car import structs
 from opendbc.car.honda.carcontroller import NidecAngleSteer
 from opendbc.car.honda.interface import CarInterface
+from opendbc.car.honda.nidec_pedal import PEDAL_MAX, PEDAL_PRESSED, create_pedal_command
 from opendbc.car.honda.values import CAR, HondaSafetyFlags, NidecAngleParams
 from opendbc.car.lateral import get_max_angle_delta_vm, get_max_angle_vm
 from opendbc.car.vehicle_model import VehicleModel
@@ -29,6 +31,7 @@ class Btn:
 #    * normal (PCM-enable)
 #    * alt SCM messages  (PCM-enable)
 #    * modified EPS firmware, steering by angle
+#    * comma pedal (button-enable), alone and with steering by angle
 #  * Bosch
 #    * Bosch with Longitudinal Support
 #  * Bosch Radarless
@@ -338,7 +341,7 @@ class TestHondaNidecAngleSafety(TestHondaNidecPcmSafety, common.AngleSteeringSaf
     self.VM = VehicleModel(self.CP)
     self.packer = CANPackerSafety("honda_civic_touring_2016_can_generated")
     self.safety = libsafety_py.libsafety
-    self.safety.set_safety_hooks(CarParams.SafetyModel.hondaNidec, self.CP.safetyConfigs[-1].safetyParam)
+    self.safety.set_safety_hooks(CarParams.SafetyModel.hondaNidec, self.CP.safetyConfigs[-1].safetyParam | self.SAFETY_PARAM)
     self.safety.init_tests()
     self._rx_steer_status()
 
@@ -563,6 +566,142 @@ class TestHondaNidecAngleSafety(TestHondaNidecPcmSafety, common.AngleSteeringSaf
         steered += active
         self.assertTrue(self._tx(self._angle_cmd_msg(angle / self.DEG_TO_CAN, active)), f"{i=} {v=} {angle=} {active=}")
       self.assertGreater(steered, 500)
+
+
+class HondaNidecPedalBase(HondaButtonEnableBase):
+  """
+    Gas through a comma pedal. The car's own cruise control stays off, openpilot engages with the buttons
+  """
+  safety: libsafety_py.LibSafety
+  _rx: Callable[..., bool]
+  _tx: Callable[..., bool]
+  _send_acc_hud_msg: Callable[..., libsafety_py.CANPacket]
+  _powertrain_data_msg: Callable[..., libsafety_py.CANPacket]
+
+  TX_MSGS = HONDA_N_COMMON_TX_MSGS + [[0x200, 0]]
+  MAX_PEDAL = (1037, 2074)  # raw, the two sensors
+  PRESSED = 492  # raw, the mean of the two sensors
+  cnt_pedal = 0
+
+  def _pedal_sensor_msg(self, raw_1, raw_2, counter=None):
+    if counter is None:
+      counter = self.__class__.cnt_pedal % 16
+      self.__class__.cnt_pedal += 1
+    return common.make_msg(0, 0x201, dat=raw_1.to_bytes(2, "big") + raw_2.to_bytes(2, "big") + bytes([counter, 0]))
+
+  def _rx_check_msg(self, addr, bus, values=None):
+    if addr == 0x201:  # the packer doesn't count for it
+      values = {"COUNTER_PEDAL": self.cnt_pedal % 16, **(values or {})}
+      self.__class__.cnt_pedal += 1
+    return super()._rx_check_msg(addr, bus, values)
+
+  def _user_gas_msg(self, gas):
+    raw = self.PRESSED + 50 if gas else 330
+    return self._pedal_sensor_msg(raw, raw)
+
+  def _pedal_cmd_msg(self, raw_1, raw_2):
+    return common.make_msg(0, 0x200, dat=raw_1.to_bytes(2, "big") + raw_2.to_bytes(2, "big") + b"\x80\x00")
+
+  def test_gas_pressed_bits(self):
+    pass  # not a bit, see test_pedal_threshold
+
+  def test_pedal_threshold(self):
+    self.assertEqual(self.PRESSED, PEDAL_PRESSED)
+    for raw_1, raw_2 in ((0, 0), (330, 660), (328, 656), (492, 492), (984, 0), (985, 0), (493, 493), (0, 986), (330, 656), (65535, 65535)):
+      self._rx(self._pedal_sensor_msg(raw_1, raw_2))
+      self.assertEqual((raw_1 + raw_2) // 2 > self.PRESSED, self.safety.get_gas_pressed_prev(), msg=f"{raw_1=} {raw_2=}")
+
+  def test_car_gas_pedal_is_ignored(self):
+    # it has openpilot's own gas in it
+    self._rx(self._powertrain_data_msg(gas_pressed=100))
+    self.assertFalse(self.safety.get_gas_pressed_prev())
+
+  def test_pedal_safety_check(self):
+    max_1, max_2 = self.MAX_PEDAL
+    for controls_allowed in (False, True):
+      for gas_pressed in (False, True):
+        self.safety.set_controls_allowed(controls_allowed)
+        self.safety.set_gas_pressed_prev(gas_pressed)
+        allowed = controls_allowed and not gas_pressed
+        self.assertTrue(self._tx(self._pedal_cmd_msg(0, 0)))
+        for raw_1 in (0, 1, 256, 500, max_1 - 1, max_1, max_1 + 1, 4095, 65535):
+          for raw_2 in (0, 1, 256, 1000, max_2 - 1, max_2, max_2 + 1, 4095, 65535):
+            ok = raw_1 == raw_2 == 0 or (allowed and raw_1 <= max_1 and raw_2 <= max_2)
+            self.assertEqual(ok, self._tx(self._pedal_cmd_msg(raw_1, raw_2)), msg=f"{raw_1=} {raw_2=} {allowed=}")
+
+  def test_car_controller_within_limits(self):
+    packer = CANPacker("honda_civic_touring_2016_can_generated")
+    for controls_allowed in (False, True):
+      self.safety.set_controls_allowed(controls_allowed)
+      for i, gas in enumerate(np.linspace(0, PEDAL_MAX, 200)):
+        addr, dat, bus = create_pedal_command(packer, 0, float(gas), i)
+        self.assertEqual(controls_allowed or gas == 0, self._tx(libsafety_py.make_CANPacket(addr, bus, dat)), msg=f"{gas=}")
+    # and the limit is a real one
+    addr, dat, bus = create_pedal_command(packer, 0, PEDAL_MAX + 1, 0)
+    self.assertFalse(self._tx(libsafety_py.make_CANPacket(addr, bus, dat)))
+
+  def test_no_gas_after_disengaging(self):
+    for disengage in (self._user_brake_msg(1), self._button_msg(Btn.CANCEL, main_on=True), self._acc_state_msg(False)):
+      self._rx(self._user_brake_msg(0))
+      self._rx(self._acc_state_msg(True))
+      self._rx(self._user_gas_msg(0))
+      self.safety.set_controls_allowed(True)
+      self.assertTrue(self._tx(self._pedal_cmd_msg(800, 1600)))
+      self._rx(disengage)
+      self.assertFalse(self._tx(self._pedal_cmd_msg(800, 1600)))
+      self.assertTrue(self._tx(self._pedal_cmd_msg(0, 0)))
+
+  def test_cruise_control_of_the_car_does_not_engage(self):
+    self._rx(self._acc_state_msg(True))
+    self._rx(self._powertrain_data_msg(cruise_on=False))
+    self._rx(self._powertrain_data_msg(cruise_on=True))
+    self.assertFalse(self.safety.get_controls_allowed())
+    # openpilot turns it off when it comes on with the same button
+    self.safety.set_controls_allowed(True)
+    self._rx(self._powertrain_data_msg(cruise_on=False))
+    self.assertTrue(self.safety.get_controls_allowed())
+
+  def test_pedal_sensor_counter(self):
+    self.safety.set_controls_allowed(True)
+    self.assertTrue(all(self._rx(self._pedal_sensor_msg(330, 660)) for _ in range(40)))
+    self.assertTrue(self.safety.get_controls_allowed())
+    # the same message over and over: the sensor hangs
+    ok = [self._rx(self._pedal_sensor_msg(330, 660, counter=3)) for _ in range(10)]
+    self.assertFalse(ok[-1])
+    self.assertFalse(self.safety.get_controls_allowed())
+
+
+class TestHondaNidecPedalSafety(HondaNidecPedalBase, TestHondaNidecSafetyBase):
+  """
+    Covers the Honda Nidec safety mode with a comma pedal
+  """
+  SAFETY_PARAM = HondaSafetyFlags.NIDEC_PEDAL
+
+  def test_only_with_the_flag(self):
+    # the alt Nidecs have no pedal support
+    for param in (0, HondaSafetyFlags.NIDEC_ANGLE, HondaSafetyFlags.NIDEC_ALT, HondaSafetyFlags.NIDEC_ALT | HondaSafetyFlags.NIDEC_PEDAL):
+      self.safety.set_safety_hooks(CarParams.SafetyModel.hondaNidec, param)
+      self.safety.init_tests()
+      self.safety.set_controls_allowed(True)
+      self.assertFalse(self._tx(self._pedal_cmd_msg(0, 0)))
+      self.assertFalse(self._tx(self._pedal_cmd_msg(800, 1600)))
+      self._rx(self._pedal_sensor_msg(1000, 1000))
+      self.assertFalse(self.safety.get_gas_pressed_prev())
+      self._rx(self._powertrain_data_msg(gas_pressed=1))
+      self.assertTrue(self.safety.get_gas_pressed_prev())
+
+
+class TestHondaNidecAnglePedalSafety(HondaNidecPedalBase, TestHondaNidecAngleSafety):
+  """
+    Covers the Honda Nidec safety mode with a comma pedal and angle steering
+  """
+  SAFETY_PARAM = HondaSafetyFlags.NIDEC_ANGLE | HondaSafetyFlags.NIDEC_PEDAL
+
+  def test_buttons(self):
+    pass  # for the car's own cruise control
+
+  def test_mode_bit(self):
+    pass  # changes the safety param
 
 
 class TestHondaNidecPcmAltSafety(TestHondaNidecPcmSafety):

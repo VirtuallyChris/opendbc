@@ -25,6 +25,8 @@ class CarInterface(CarInterfaceBase):
     if CP.flags & HondaFlags.BOSCH:
       return CarControllerParams.BOSCH_ACCEL_MIN, CarControllerParams.BOSCH_ACCEL_MAX
     else:
+      if CP.flags & HondaFlags.NIDEC_PEDAL:
+        return CarControllerParams.NIDEC_ACCEL_MIN, CarControllerParams.NIDEC_ACCEL_MAX
       # NIDECs don't allow acceleration near cruise_speed,
       # so limit limits of pid to prevent windup
       ACCEL_MAX_VALS = [CarControllerParams.NIDEC_ACCEL_MAX, 0.2]
@@ -56,6 +58,12 @@ class CarInterface(CarInterfaceBase):
       ret.openpilotLongitudinalControl = True
 
       ret.pcmCruise = True
+
+      # a comma pedal in the gas pedal's wiring. Bosch cars have another message with this address
+      if candidate == CAR.HONDA_CIVIC and fingerprint[CAN.pt].get(0x201) == 6:
+        ret.flags |= HondaFlags.NIDEC_PEDAL.value
+        ret.safetyConfigs[-1].safetyParam |= HondaSafetyFlags.NIDEC_PEDAL.value
+        ret.pcmCruise = False  # openpilot keeps the set speed, the car's own cruise control stays off
 
     if candidate == CAR.HONDA_CRV_5G and 0x12f8bfa7 in fingerprint[CAN.radar]:
       ret.flags |= HondaFlags.HAS_BSM.value
@@ -216,6 +224,13 @@ class CarInterface(CarInterfaceBase):
     assert CP.carFingerprint == CAR.HONDA_CIVIC
     CP.steerControlType = structs.CarParams.SteerControlType.angle
     CP.safetyConfigs[-1].safetyParam |= HondaSafetyFlags.NIDEC_ANGLE.value
+
+  @staticmethod
+  def disable_nidec_pedal(CP):
+    """Gas through the car's cruise control again. Without commands the pedal board only passes the driver's foot through."""
+    CP.flags &= ~HondaFlags.NIDEC_PEDAL.value
+    CP.safetyConfigs[-1].safetyParam &= ~HondaSafetyFlags.NIDEC_PEDAL.value
+    CP.pcmCruise = True
 
   @staticmethod
   def init(CP, can_recv, can_send, communication_control=None):

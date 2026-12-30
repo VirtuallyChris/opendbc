@@ -94,6 +94,7 @@ class HondaSafetyFlags(IntFlag):
   RADARLESS = 8
   BOSCH_CANFD = 16
   NIDEC_ANGLE = 64
+  NIDEC_PEDAL = 128
 
 
 class HondaFlags(IntFlag):
@@ -117,6 +118,7 @@ class HondaFlags(IntFlag):
   HAS_BSM = 1024  # blind spot monitoring
   HYBRID = 2048
   BOSCH_TJA_CONTROL = 4096
+  NIDEC_PEDAL = 8192  # detected: a comma pedal presses the gas
 
 
 # Car button codes

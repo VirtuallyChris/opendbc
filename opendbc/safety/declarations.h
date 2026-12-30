@@ -363,6 +363,7 @@ typedef struct {
   bool honda_bosch_radarless;
   bool honda_bosch_canfd;
   bool honda_nidec_angle;  // modified EPS firmware that closes the loop on a steering angle
+  bool honda_nidec_pedal;  // a comma pedal presses the gas
   HondaHw honda_hw;
 
   bool hyundai_ev_gas_signal;

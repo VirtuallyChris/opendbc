@@ -4,6 +4,7 @@ from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, rate_limit, make_tester_present_msg, structs
 from opendbc.car.honda import hondacan
 from opendbc.car.honda.nidec_long import NidecLongController
+from opendbc.car.honda.nidec_pedal import PEDAL_MAX, create_pedal_command
 from opendbc.car.honda.values import CAR, CruiseButtons, HondaFlags, CarControllerParams, HondaSafetyFlags, NidecAngleParams
 from opendbc.car.interfaces import CarControllerBase
 from opendbc.car.lateral import apply_steer_angle_limits_vm, get_max_angle_delta_vm, get_max_angle_vm
@@ -158,6 +159,9 @@ class CarController(CarControllerBase):
           can_sends.append(hondacan.create_brake_command(self.packer, self.CAN, apply_brake, pump_on,
                                                          pcm_override, pcm_cancel_cmd, alert_fcw, CS.stock_brake))
           self.brake = apply_brake / self.params.NIDEC_BRAKE_MAX
+          if self.nidec_long.pedal is not None:
+            can_sends.append(create_pedal_command(self.packer, self.CAN.pt, self.nidec_long.pedal.gas, self.frame // 2))
+            CS.pedal_commands += 1
 
     # Send dashboard UI commands.
     if self.frame % 10 == 0:
@@ -179,7 +183,7 @@ class CarController(CarControllerBase):
           can_sends.append(hondacan.create_legacy_brake_command(self.packer, self.CAN.pt))
         if self.nidec_long is not None:
           self.speed = pcm_speed
-          self.gas = pcm_gas / self.params.NIDEC_GAS_MAX
+          self.gas = pcm_gas / self.params.NIDEC_GAS_MAX if self.nidec_long.pedal is None else self.nidec_long.pedal.gas / PEDAL_MAX
           self.accel = float(self.nidec_long.accel)
 
     new_actuators = actuators.as_builder()

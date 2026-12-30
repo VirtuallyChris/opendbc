@@ -25,7 +25,8 @@ import numpy as np
 from opendbc.car import ACCELERATION_DUE_TO_GRAVITY, DT_CTRL, rate_limit, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.common.pid import PIDController
-from opendbc.car.honda.values import CAR
+from opendbc.car.honda.nidec_pedal import PEDAL_DELAY_S, NidecPedal, pedal_coast
+from opendbc.car.honda.values import CAR, HondaFlags
 from opendbc.car.honda.nidec_long_helpers import DelayLine, NIDEC_BRAKE_ACCEL_SCALE, NIDEC_BRAKE_BANDS, NidecAccelValid, \
                                                 NIDEC_LAUNCH_GAS_FULL_ACCEL, NidecBrakeCoast, NidecBrakeGain, \
                                                 nidec_band_weights as band_weights, \
@@ -149,6 +150,12 @@ NIDEC_LAUNCH_BLIND_TICKS = 30  # after the first motion aEgo is the speed filter
 NIDEC_LAUNCH_LEARN = 0.2  # scale change per launch for each m/s2 of error
 NIDEC_LAUNCH_SCALE_MIN = 0.5
 NIDEC_LAUNCH_SCALE_MAX = 2.0
+
+# comma pedal (nidec_pedal.py): the car answers it twice as fast as the PCM's cruise control, so the integral may do more
+NIDEC_PEDAL_PID_SCALE = 0.5
+NIDEC_PEDAL_PID_LIMIT = 0.5  # m/s2
+NIDEC_PEDAL_COAST_SPEED = 3.0  # m/s, slower it creeps
+NIDEC_PEDAL_COAST_HYST = 0.05  # m/s2
 
 DEFAULTS = {
   "average_factor": 0.5,   # PCM one-pole smoothing of PCM_GAS, as modeled by the feedforward
@@ -289,6 +296,12 @@ class NidecLongController:
   def __init__(self, CP, params):
     self.CP = CP
     self.params = params
+    # with a comma pedal the PCM's cruise control stays off: no launch lead, no reopening and none of the gas learners
+    self.pedal = NidecPedal(2 * DT_CTRL) if CP.flags & HondaFlags.NIDEC_PEDAL else None
+    self.gas_lookahead_s = NIDEC_GAS_LOOKAHEAD_S if self.pedal is None else PEDAL_DELAY_S
+    gas_ref_delay = NIDEC_GAS_PID_REF_DELAY_S if self.pedal is None else PEDAL_DELAY_S
+    self.gas_pid_scale = NIDEC_GAS_PID_SCALE if self.pedal is None else NIDEC_PEDAL_PID_SCALE
+    self.gas_pid_limit = NIDEC_PID_POS_LIMIT if self.pedal is None else NIDEC_PEDAL_PID_LIMIT
     self.store = LearnedStore()
     get = self.store.get
     seeds = NIDEC_CAR_SEEDS.get(CP.carFingerprint, {})
@@ -334,8 +347,8 @@ class NidecLongController:
     # request was up and whether the brake floor set the brake).
     brake_delay = CP.longitudinalActuatorDelay + NIDEC_BRAKE_SHAPE_DELAY
     self.plan_accel_delay = DelayLine(brake_delay, DT_CTRL)
-    self.gas_ref_delay = DelayLine(NIDEC_GAS_PID_REF_DELAY_S, DT_CTRL)
-    self.gas_ref_braked = DelayLine(NIDEC_GAS_PID_REF_DELAY_S, DT_CTRL, False)  # whether the brake was on back then
+    self.gas_ref_delay = DelayLine(gas_ref_delay, DT_CTRL)
+    self.gas_ref_braked = DelayLine(gas_ref_delay, DT_CTRL, False)  # whether the brake was on back then
     self.brake_cmd_delay = DelayLine(brake_delay, 2 * DT_CTRL, (0.0, 0.0, 0.0, False, False))
 
     self.windfactor = get("wind_factor", DEFAULTS["wind_factor"])
@@ -448,14 +461,14 @@ class NidecLongController:
     if self.plan_accels is None:
       return 0.0
     now = np.interp(self.CP.longitudinalActuatorDelay, PLAN_T_IDXS, self.plan_accels)
-    ahead = np.interp(NIDEC_GAS_LOOKAHEAD_S, PLAN_T_IDXS, self.plan_accels)
+    ahead = np.interp(self.gas_lookahead_s, PLAN_T_IDXS, self.plan_accels)
     return float(np.clip(ahead - now, -NIDEC_GAS_LOOKAHEAD_MAX, NIDEC_GAS_LOOKAHEAD_MAX))
 
   def _plan_until_gas(self):
-    """The planned accel from CP.longitudinalActuatorDelay to when the PCM answers, None without a live plan."""
+    """The planned accel from CP.longitudinalActuatorDelay to when the gas answers, None without a live plan."""
     if self.plan_accels is None:
       return None
-    return np.interp(np.linspace(self.CP.longitudinalActuatorDelay, NIDEC_GAS_LOOKAHEAD_S, 8), PLAN_T_IDXS, self.plan_accels).tolist()
+    return np.interp(np.linspace(self.CP.longitudinalActuatorDelay, self.gas_lookahead_s, 8), PLAN_T_IDXS, self.plan_accels).tolist()
 
   def _gas_request(self, accel):
     """The accel to ask the gas side for: actuators.accel, but no more than the plan during a launch.
@@ -484,6 +497,11 @@ class NidecLongController:
   def _launch_measurable(self):
     return self.launch_move_tick >= 0 and self.launch_ticks - self.launch_move_tick > NIDEC_LAUNCH_BLIND_TICKS
 
+  def _pedal_can_slow(self, accel, v_ego):
+    """Whether coming off the gas slows the car enough, without the brake (accel in m/s2, hill included)."""
+    hyst = NIDEC_PEDAL_COAST_HYST if self.braking else -NIDEC_PEDAL_COAST_HYST
+    return v_ego > NIDEC_PEDAL_COAST_SPEED and accel > pedal_coast(v_ego) + hyst
+
   def _overshoot(self, a_ego, gas_ref):
     """Accel (m/s2) to take off the request because the car pulls harder than it was asked to."""
     if self.apply_brake_last > 0 or (self.launch_active and not self._launch_measurable()):
@@ -503,7 +521,7 @@ class NidecLongController:
     hill_brake = math.sin(self.pitch) * ACCELERATION_DUE_TO_GRAVITY
     # within 2 m/s of the displayed set speed the PCM's own governor owns the acceleration, so no
     # learner may read the response there
-    set_speed_governed = nidec_set_speed_governed(CS.out.vEgo, CS.out.cruiseState.speed)
+    set_speed_governed = self.pedal is None and nidec_set_speed_governed(CS.out.vEgo, CS.out.cruiseState.speed)
     prior_windfactor = self.windfactor
     accel_valid = self.accel_valid.update(CS.out.vEgoRaw)
     # not engaged: no command is being answered, so the delayed reference starts at the car's own accel
@@ -538,13 +556,13 @@ class NidecLongController:
                                       min(self.brake_ease_share, eased))
         else:
           self.brake_ease_share = 0.0
-        self.nidec_pid.pos_limit = max(NIDEC_PID_POS_LIMIT, -self.brake_ease_share * accel_req)
+        self.nidec_pid.pos_limit = max(self.gas_pid_limit if not braking else NIDEC_PID_POS_LIMIT, -self.brake_ease_share * accel_req)
         # no error where aEgo is the speed filter answering a wheel speed sensor edge (see NidecAccelValid)
         pid_error = pid_accel_ref - CS.out.aEgo if (accel_valid or actuators.accel >= 1e-5) else 0.0
         if not self.soft_stop.learn_ok:
           pid_error = 0.0  # the soft landing brakes less than asked on purpose
         if not braking:
-          pid_error *= NIDEC_GAS_PID_SCALE
+          pid_error *= self.gas_pid_scale
         self.nidec_pid_factor = self.nidec_pid.update(error=pid_error, speed=CS.out.vEgo)
         # don't drop the integral at the launch lurch, nor for the rest of a launch window: it would only
         # hand an offset to the brake at window exit
@@ -563,7 +581,7 @@ class NidecLongController:
 
         gas_error = self.accel - CS.out.aEgo
         wind_adjust = 1 + self.wind_brake(CS.out.vEgo) / 1000
-        if not set_speed_governed:
+        if self.pedal is None and not set_speed_governed:
           self.windfactor = np.clip(self.windfactor * (wind_adjust if (gas_error > 0) else 1.0 / wind_adjust), 0.1, 3.0)
         gas_pedal_force = self.accel
         if gas_pedal_force <= 0.0:  # don't reduce windfactor while braking, allow increases
@@ -596,10 +614,12 @@ class NidecLongController:
       else:
         brake = compute_brake_nidec(adjust_accel, CS.out.vEgo, self.creep_factor)
       if (actuators.longControlState == LongCtrlState.pid) and (not CS.out.stockAeb) and (not CS.out.gasPressed) \
-         and (1e-5 <= CS.out.vEgo <= CS.out.cruiseState.speed - 2.):
+         and CS.out.vEgo >= 1e-5 and (self.pedal is not None or CS.out.vEgo <= CS.out.cruiseState.speed - 2.):
         self.creep_factor = 0.0
       if actuators.longControlState == LongCtrlState.pid and not CS.out.stockAeb and hill_brake > NIDEC_TAP_DOWNHILL:
         brake = self.tap_release.update(brake, self.braking, CS.out.vEgo, self._plan_until_gas())
+      if self.pedal is not None and self._pedal_can_slow(adjust_accel, CS.out.vEgo):
+        brake = 0.0
     else:
       self.accel = 0.0
       adjust_accel = 0.0
@@ -611,10 +631,32 @@ class NidecLongController:
     self.brake_rated = rate_limit(pre_limit_brake, self.brake_rated, -2., 3 * DT_CTRL)
     self.brake_last = self.brake_shaper.update(self.brake_rated)
 
-    wind_brake_ms2 = np.interp(CS.out.vEgo, [0.0, 13.4, 22.4, 31.3, 40.2], [0.000, 0.049, 0.136, 0.267, 0.441])
-
     self._update_launch(CC, CS, gas_ref, hill_brake)
 
+    pcm_speed, pcm_accel = 0.0, 0
+    if self.pedal is None:
+      pcm_speed, pcm_accel = self._update_pcm(CC, CS, accel_req, adjust_accel, gas_ref, hill_brake, set_speed_governed, prior_windfactor)
+
+    # *** brake (50 Hz) ***
+    brake_cmd = None
+    if send_brake:
+      brake_cmd, pcm_speed = self._update_brake(CC, CS, frame, hill_brake, accel_valid, set_speed_governed, pcm_speed)
+      if self.pedal is not None:
+        self.new_accel = 0
+        # never with the brake. A fault clears with a command without gas
+        gas_accel = float(self.accel) + self.gas_lookahead + hill_brake - self._overshoot(CS.out.aEgo, gas_ref)
+        self.pedal.update(gas_accel, CS.out.vEgo, CC.longActive and self.apply_brake_last == 0 and
+                          actuators.longControlState != LongCtrlState.stopping and not CS.pedal_fault)
+
+    if frame % SAVE_PERIOD_FRAMES == 0:
+      self.store.save(self.learned_values())
+
+    self.pcm_accel = pcm_accel
+    return pcm_speed, self.new_accel, brake_cmd
+
+  def _update_pcm(self, CC, CS, accel_req, adjust_accel, gas_ref, hill_brake, set_speed_governed, prior_windfactor):
+    """Gas through the PCM's cruise control: returns the PCM_SPEED and the PCM_GAS wanted, self.new_accel is the PCM_GAS sent."""
+    wind_brake_ms2 = np.interp(CS.out.vEgo, [0.0, 13.4, 22.4, 31.3, 40.2], [0.000, 0.049, 0.136, 0.267, 0.441])
     # *** gas: PCM_SPEED lead and PCM_GAS cap ***
     max_accel = np.interp(CS.out.vEgo, self.params.NIDEC_MAX_ACCEL_BP, self.params.NIDEC_MAX_ACCEL_V)
     gas_w = band_weights(NIDEC_GAS_BANDS, CS.out.vEgo)
@@ -681,17 +723,7 @@ class NidecLongController:
 
     self._update_speed_channel(CC, CS, sf_eff, speed_w, set_speed_governed, prior_accel, max_speedcontrol,
                                prior_speed_factors, prior_speed_alphas, prior_windfactor)
-
-    # *** brake (50 Hz) ***
-    brake_cmd = None
-    if send_brake:
-      brake_cmd, pcm_speed = self._update_brake(CC, CS, frame, hill_brake, accel_valid, set_speed_governed, pcm_speed)
-
-    if frame % SAVE_PERIOD_FRAMES == 0:
-      self.store.save(self.learned_values())
-
-    self.pcm_accel = pcm_accel
-    return pcm_speed, self.new_accel, brake_cmd
+    return pcm_speed, pcm_accel
 
   def _update_launch(self, CC, CS, gas_ref, hill_brake):
     """Launch window: engaged standstill with a positive plan, until moving (>1.5 m/s) or 3 s. Measurements
@@ -730,7 +762,7 @@ class NidecLongController:
       launch_aborted = (not CC.longActive) or CS.out.gasPressed or CS.out.brakePressed or (actuators.accel < -0.05)
       launch_done = (CS.out.vEgo > 1.5) or (self.launch_ticks >= 300)
       if launch_aborted or launch_done:
-        if launch_done and not launch_aborted:
+        if launch_done and not launch_aborted and self.pedal is None:
           # dv_break: motion more than 1.5 s after brake release (or none 2 s after) grows it, sustained
           # overshoot after breakaway shrinks it
           never_moved = (self.launch_move_tick < 0) and (self.launch_release_tick >= 0) and \
@@ -869,7 +901,8 @@ class NidecLongController:
     apply_brake, floor_bound = nidec_brake_guard(coast_brake, nidec_brake_scale(self.brake_pid_factor, coast_brake), brake_floor)
     brake_accel_delayed, apply_brake_delayed, v_ego_delayed, brake_requested_delayed, floor_bound_delayed = \
       self.brake_cmd_delay.push((float(self.accel), float(apply_brake), float(CS.out.vEgo), self.brake_last > 0, floor_bound))
-    self.gas_off_time = self.gas_off_time + 2 * DT_CTRL if self.new_accel == 0 else 0.0
+    gas_off = self.new_accel == 0 if self.pedal is None else self.pedal.gas == 0.0
+    self.gas_off_time = self.gas_off_time + 2 * DT_CTRL if gas_off else 0.0
     if (actuators.longControlState == LongCtrlState.pid) and (CS.out.vEgo > 1e-5) and (not CS.out.stockAeb) and accel_valid and \
        self.soft_stop.learn_ok and \
        (not ((self.accel >= 1e-5) and CS.out.vEgo < 1.0)):  # don't wind the integrators at the launch lurch
@@ -921,7 +954,7 @@ class NidecLongController:
       self.gas_recovery_ticks = GAS_RECOVERY_TICKS
       self.tap_hold_ticks = NIDEC_TAP_HOLD_TICKS
       self.nidec_pid.i = max(self.nidec_pid.i, 0.0)
-      if CS.car_gas_available:  # nothing else shows when the throttle is open
+      if CS.car_gas_available and self.pedal is None:  # nothing else shows when the throttle is open
         self.reopen.start()
 
     if not set_speed_governed:

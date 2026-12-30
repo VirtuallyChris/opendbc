@@ -8,6 +8,7 @@ from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.values import CAR, DBC, STEER_THRESHOLD, HondaFlags, CruiseButtons, CruiseSettings, \
                                                  GearShifter, CarControllerParams, NidecAngleParams
+from opendbc.car.honda.nidec_pedal import PEDAL_FAULT_FRAMES, PEDAL_PRESSED
 from opendbc.car.interfaces import CarStateBase
 
 TransmissionType = structs.CarParams.TransmissionType
@@ -66,6 +67,12 @@ class CarState(CarStateBase):
     self.car_gas = 0.0
     self.car_gas_available = False
     self.engine_rpm = 0.0
+
+    # comma pedal
+    self.pedal = bool(CP.flags & HondaFlags.NIDEC_PEDAL)
+    self.pedal_fault = False  # the board only passes the driver's foot through
+    self.pedal_fault_frames = 0
+    self.pedal_commands = 0  # counted by the car controller
 
     # When available we use cp.vl["CAR_SPEED"]["ROUGH_CAR_SPEED_2"] to populate vEgoCluster
     # However, on cars without a digital speedometer this is not always present (HRV, FIT, CRV 2016, ILX and RDX)
@@ -187,6 +194,8 @@ class CarState(CarStateBase):
         else:
           ret.accFaulted = bool(cp.vl[self.brake_error_msg]["BRAKE_ERROR_1"] or cp.vl[self.brake_error_msg]["BRAKE_ERROR_2"])
 
+      ret.accFaulted |= self.pedal_fault_frames > PEDAL_FAULT_FRAMES
+
       # Log non-critical stock ACC/LKAS faults if Nidec (camera)
       if not (self.CP.flags & HondaFlags.BOSCH):
         ret.carFaultedNonCritical = bool(cp_cam.vl["ACC_HUD"]["ACC_PROBLEM"] or cp_cam.vl["LKAS_HUD"]["LKAS_PROBLEM"])
@@ -214,6 +223,13 @@ class CarState(CarStateBase):
       ret.gearShifter = self.parse_gear_shifter(gear_position)
 
     ret.gasPressed = cp.vl["POWERTRAIN_DATA"]["PEDAL_GAS"] > 1e-5
+    if self.pedal:
+      # that has openpilot's gas in it, this is the foot alone
+      sensor = cp.vl["GAS_SENSOR"]
+      ret.gasPressed = (sensor["INTERCEPTOR_GAS"] + sensor["INTERCEPTOR_GAS2"]) // 2 > PEDAL_PRESSED
+      # it starts in a fault state and goes back to one whenever the commands stop, until it sees a command without gas
+      self.pedal_fault = sensor["STATE"] != 0
+      self.pedal_fault_frames = self.pedal_fault_frames + 1 if self.pedal_fault and self.pedal_commands > 0 else 0
 
     ret.steeringTorque = cp.vl["STEER_STATUS"]["STEER_TORQUE_SENSOR"]
     ret.steeringPressed = abs(ret.steeringTorque) > STEER_THRESHOLD.get(self.CP.carFingerprint, 1200)

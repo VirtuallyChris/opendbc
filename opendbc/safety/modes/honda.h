@@ -24,6 +24,10 @@
   {.msg = {{0x14A, 0, 8, 100U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* STEERING_SENSORS */  \
   {.msg = {{0x1D0, 0, 8, 50U, .ignore_counter = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* WHEEL_SPEEDS */  \
 
+// Comma pedal: the driver's foot on the gas
+#define HONDA_NIDEC_PEDAL_RX_CHECK                                                                                                      \
+  {.msg = {{0x201, 0, 6, 50U, .max_counter = 15U, .ignore_checksum = true, .ignore_quality_flag = true}, { 0 }, { 0 }}},  /* GAS_SENSOR */  \
+
 #define HONDA_BTN_MAIN 1U
 #define HONDA_BTN_CANCEL 2U
 #define HONDA_BTN_SET 3U
@@ -56,12 +60,20 @@ static uint32_t honda_compute_checksum(const CANPacket_t *msg) {
 }
 
 static uint8_t honda_get_counter(const CANPacket_t *msg) {
-  uint32_t counter_byte = GET_LEN(msg) - 1U;
-  return (msg->data[counter_byte] >> 4U) & 0x3U;
+  uint8_t counter;
+  if (msg->addr == 0x201U) {
+    counter = msg->data[4] & 0xFU;  // comma pedal
+  } else {
+    uint32_t counter_byte = GET_LEN(msg) - 1U;
+    counter = (msg->data[counter_byte] >> 4U) & 0x3U;
+  }
+  return counter;
 }
 
 static void honda_rx_hook(const CANPacket_t *msg) {
-  const bool pcm_cruise = ((safety_setup.honda_hw == HONDA_BOSCH) && !safety_setup.honda_bosch_long) || (safety_setup.honda_hw == HONDA_NIDEC);
+  // with a comma pedal the car's own cruise control stays off
+  const bool pcm_cruise = ((safety_setup.honda_hw == HONDA_BOSCH) && !safety_setup.honda_bosch_long) ||
+                          ((safety_setup.honda_hw == HONDA_NIDEC) && !safety_setup.honda_nidec_pedal);
   unsigned int pt_bus = honda_get_pt_bus();
 
   // sample speed
@@ -162,8 +174,16 @@ static void honda_rx_hook(const CANPacket_t *msg) {
     }
   }
 
-  if (msg->addr == 0x17CU) {
-    safety.gas_pressed = msg->data[0] != 0U;
+  if (safety_setup.honda_nidec_pedal) {
+    // the gas pedal in 0x17C has openpilot's gas in it. Must match PEDAL_PRESSED in opendbc/car/honda/nidec_pedal.py
+    const uint32_t HONDA_PEDAL_PRESSED = 492;
+    if (msg_matches(msg, 0x201U, pt_bus)) {
+      safety.gas_pressed = ((GET_BYTES_BE(msg, 0, 2) + GET_BYTES_BE(msg, 2, 2)) / 2U) > HONDA_PEDAL_PRESSED;
+    }
+  } else {
+    if (msg->addr == 0x17CU) {
+      safety.gas_pressed = msg->data[0] != 0U;
+    }
   }
 
   if (msg_matches(msg, 0x1FAU, 2U)) {
@@ -244,6 +264,15 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
     .inactive_speed = 0,
   };
 
+  // comma pedal, raw values of its two sensors: 180 of the 255 units of the gas pedal. Must match PEDAL_MAX in
+  // opendbc/car/honda/nidec_pedal.py. The second sensor reads twice the first
+  const LongitudinalLimits HONDA_PEDAL_LIMITS_1 = {
+    .max_gas = 1037,
+  };
+  const LongitudinalLimits HONDA_PEDAL_LIMITS_2 = {
+    .max_gas = 2074,
+  };
+
   bool tx = true;
 
   unsigned int bus_pt = honda_get_pt_bus();
@@ -261,6 +290,15 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
     const bool gas_override_mirror = safety.controls_allowed && safety.gas_pressed_prev && (pcm_gas <= HONDA_NIDEC_LONG_LIMITS.max_gas);
     bool violation = speed_violation || gas_violation;
     if (violation && !gas_override_mirror) {
+      tx = false;
+    }
+  }
+
+  // GAS: safety check (comma pedal)
+  if (msg_matches(msg, 0x200U, bus_pt)) {
+    const bool violation_1 = longitudinal_gas_checks((int)GET_BYTES_BE(msg, 0, 2), HONDA_PEDAL_LIMITS_1);
+    const bool violation_2 = longitudinal_gas_checks((int)GET_BYTES_BE(msg, 2, 2), HONDA_PEDAL_LIMITS_2);
+    if (violation_1 || violation_2) {
       tx = false;
     }
   }
@@ -379,8 +417,19 @@ static safety_config honda_nidec_init(uint16_t param) {
     {0x33D, 0, 5, .check_relay = true},
   };
 
+  // with a comma pedal
+  static const CanMsg HONDA_N_PEDAL_TX_MSGS[] = {
+    {0xE4, 0, 5, .check_relay = true},
+    {0x194, 0, 4, .check_relay = true},
+    {0x1FA, 0, 8, .check_relay = false},
+    {0x30C, 0, 8, .check_relay = true},
+    {0x33D, 0, 5, .check_relay = true},
+    {0x200, 0, 6, .check_relay = false},
+  };
+
   const uint16_t HONDA_PARAM_NIDEC_ALT = 4;
   const uint16_t HONDA_PARAM_NIDEC_ANGLE = 64;
+  const uint16_t HONDA_PARAM_NIDEC_PEDAL = 128;
 
   safety_setup.honda_hw = HONDA_NIDEC;
   safety_setup.honda_alt_brake_msg = false;
@@ -392,6 +441,7 @@ static safety_config honda_nidec_init(uint16_t param) {
 
   bool enable_nidec_alt = GET_FLAG(param, HONDA_PARAM_NIDEC_ALT);
   safety_setup.honda_nidec_angle = GET_FLAG(param, HONDA_PARAM_NIDEC_ANGLE) && !enable_nidec_alt;
+  safety_setup.honda_nidec_pedal = GET_FLAG(param, HONDA_PARAM_NIDEC_PEDAL) && !enable_nidec_alt;
 
   if (enable_nidec_alt) {
     // For Nidecs with main on signal on an alternate msg (missing 0x326)
@@ -401,6 +451,23 @@ static safety_config honda_nidec_init(uint16_t param) {
     };
 
     SET_RX_CHECKS(honda_nidec_alt_rx_checks, ret);
+  } else if (safety_setup.honda_nidec_angle && safety_setup.honda_nidec_pedal) {
+    static const RxCheck honda_nidec_angle_pedal_rx_checks[] = {
+      HONDA_COMMON_RX_CHECKS(0)
+      {.msg = {{0x1FA, 2, 8, 50U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // BRAKE_COMMAND
+      HONDA_NIDEC_ANGLE_RX_CHECKS
+      HONDA_NIDEC_PEDAL_RX_CHECK
+    };
+
+    SET_RX_CHECKS(honda_nidec_angle_pedal_rx_checks, ret);
+  } else if (safety_setup.honda_nidec_pedal) {
+    static const RxCheck honda_nidec_pedal_rx_checks[] = {
+      HONDA_COMMON_RX_CHECKS(0)
+      {.msg = {{0x1FA, 2, 8, 50U, .max_counter = 3U, .ignore_quality_flag = true}, { 0 }, { 0 }}},  // BRAKE_COMMAND
+      HONDA_NIDEC_PEDAL_RX_CHECK
+    };
+
+    SET_RX_CHECKS(honda_nidec_pedal_rx_checks, ret);
   } else if (safety_setup.honda_nidec_angle) {
     static const RxCheck honda_nidec_angle_rx_checks[] = {
       HONDA_COMMON_RX_CHECKS(0)
@@ -419,7 +486,11 @@ static safety_config honda_nidec_init(uint16_t param) {
     SET_RX_CHECKS(honda_nidec_common_rx_checks, ret);
   }
 
-  SET_TX_MSGS(HONDA_N_TX_MSGS, ret);
+  if (safety_setup.honda_nidec_pedal) {
+    SET_TX_MSGS(HONDA_N_PEDAL_TX_MSGS, ret);
+  } else {
+    SET_TX_MSGS(HONDA_N_TX_MSGS, ret);
+  }
 
   return ret;
 }
@@ -498,6 +569,7 @@ static safety_config honda_bosch_init(uint16_t param) {
 
   safety_setup.honda_hw = HONDA_BOSCH;
   safety_setup.honda_nidec_angle = false;
+  safety_setup.honda_nidec_pedal = false;
   safety_setup.honda_bosch_radarless = GET_FLAG(param, HONDA_PARAM_RADARLESS);
   safety_setup.honda_bosch_canfd = GET_FLAG(param, HONDA_PARAM_BOSCH_CANFD);
   // Checking for alternate brake override from safety parameter
