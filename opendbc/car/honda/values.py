@@ -72,7 +72,7 @@ class NidecAngleParams:
   STEER_STEP = 1  # 100 Hz
   CONFIRM_FRAMES = 50  # the EPS answers the first request within 2
 
-  # Hands on the wheel, in STEER_TORQUE_SENSOR units. The EPS weakens from 1180 by itself, down to nothing at 3550. Past that it
+  # Hands on the wheel, in STEER_TORQUE_SENSOR units. The EPS weakens from 2500 by itself, down to nothing at 3550. Past that it
   # counts an angle against the driver as a fault, so let go of the wheel before. Not much before: in a tight turn the wheel's own
   # inertia gets close to 3000 in the sim.
   DRIVER_OVERRIDE = 3000
