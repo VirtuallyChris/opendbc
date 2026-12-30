@@ -576,6 +576,7 @@ class HondaNidecPedalBase(HondaButtonEnableBase):
   _rx: Callable[..., bool]
   _tx: Callable[..., bool]
   _send_acc_hud_msg: Callable[..., libsafety_py.CANPacket]
+  _rx_brake_msg: Callable[..., libsafety_py.CANPacket]
   _powertrain_data_msg: Callable[..., libsafety_py.CANPacket]
 
   TX_MSGS = HONDA_N_COMMON_TX_MSGS + [[0x200, 0]]
@@ -628,6 +629,15 @@ class HondaNidecPedalBase(HondaButtonEnableBase):
           for raw_2 in (0, 1, 256, 1000, max_2 - 1, max_2, max_2 + 1, 4095, 65535):
             ok = raw_1 == raw_2 == 0 or (allowed and raw_1 <= max_1 and raw_2 <= max_2)
             self.assertEqual(ok, self._tx(self._pedal_cmd_msg(raw_1, raw_2)), msg=f"{raw_1=} {raw_2=} {allowed=}")
+
+  def test_no_gas_against_stock_aeb(self):
+    self.safety.set_controls_allowed(True)
+    for aeb in (False, True, False):
+      self._rx(self._rx_brake_msg(200 if aeb else 0, aeb_req=int(aeb)))
+      self.assertEqual(aeb, self.safety.get_honda_fwd_brake())
+      for raw in ((800, 1600), (1, 0), (0, 1)):
+        self.assertEqual(not aeb, self._tx(self._pedal_cmd_msg(*raw)), msg=f"{raw=} {aeb=}")
+      self.assertTrue(self._tx(self._pedal_cmd_msg(0, 0)))
 
   def test_car_controller_within_limits(self):
     packer = CANPacker("honda_civic_touring_2016_can_generated")

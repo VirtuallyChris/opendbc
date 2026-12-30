@@ -152,6 +152,7 @@ NIDEC_LAUNCH_SCALE_MIN = 0.5
 NIDEC_LAUNCH_SCALE_MAX = 2.0
 
 # comma pedal (nidec_pedal.py): the car answers it twice as fast as the PCM's cruise control, so the integral may do more
+FORWARD_GEARS = (structs.CarState.GearShifter.drive, structs.CarState.GearShifter.sport, structs.CarState.GearShifter.low)
 NIDEC_PEDAL_PID_SCALE = 0.5
 NIDEC_PEDAL_PID_LIMIT = 0.5  # m/s2
 NIDEC_PEDAL_COAST_SPEED = 3.0  # m/s, slower it creeps
@@ -643,10 +644,12 @@ class NidecLongController:
       brake_cmd, pcm_speed = self._update_brake(CC, CS, frame, hill_brake, accel_valid, set_speed_governed, pcm_speed)
       if self.pedal is not None:
         self.new_accel = 0
-        # never with the brake. A fault clears with a command without gas
+        # never with the brake, neither openpilot's nor the car's own emergency braking, and only in a forward gear. A fault clears
+        # with a command without gas
         gas_accel = float(self.accel) + self.gas_lookahead + hill_brake - self._overshoot(CS.out.aEgo, gas_ref)
-        self.pedal.update(gas_accel, CS.out.vEgo, CC.longActive and self.apply_brake_last == 0 and
-                          actuators.longControlState != LongCtrlState.stopping and not CS.pedal_fault)
+        self.pedal.update(gas_accel, CS.out.vEgo, CC.longActive and self.apply_brake_last == 0 and not CS.out.stockAeb and
+                          CS.out.gearShifter in FORWARD_GEARS and actuators.longControlState != LongCtrlState.stopping and
+                          not CS.pedal_fault)
 
     if frame % SAVE_PERIOD_FRAMES == 0:
       self.store.save(self.learned_values())
@@ -953,7 +956,8 @@ class NidecLongController:
     if (self.apply_brake_last > 0) and (apply_brake == 0) and CC.longActive and (not self.launch_active):
       self.gas_recovery_ticks = GAS_RECOVERY_TICKS
       self.tap_hold_ticks = NIDEC_TAP_HOLD_TICKS
-      self.nidec_pid.i = max(self.nidec_pid.i, 0.0)
+      # with a comma pedal the gas starts clean: what a weak brake needed would be too much gas
+      self.nidec_pid.i = max(self.nidec_pid.i, 0.0) if self.pedal is None else 0.0
       if CS.car_gas_available and self.pedal is None:  # nothing else shows when the throttle is open
         self.reopen.start()
 

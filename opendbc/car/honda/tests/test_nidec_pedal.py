@@ -1,4 +1,5 @@
 import unittest
+from unittest import mock
 from typing import Any
 
 import numpy as np
@@ -14,12 +15,14 @@ from opendbc.car.structs import CarParams
 from opendbc.safety.tests.libsafety import libsafety_py
 
 LongCtrlState = structs.CarControl.Actuators.LongControlState
+PARK, REVERSE, NEUTRAL, DRIVE, LOW, SPORT = 1, 2, 3, 4, 7, 10
 IDLE = (299, 597)  # raw, the foot off the pedal
 UNIT_1, UNIT_2, OFFSET = 0.253984, 0.126992, -83.3  # pedal units per bit
 
 
 def get_params(car=CAR.HONDA_CIVIC, pedal_len=6, angle=False):
   fingerprint = gen_empty_fingerprint()
+  fingerprint[0][0x191] = 8  # GEARBOX_CVT
   if pedal_len is not None:
     fingerprint[0][0x201] = pedal_len
   CP = CarInterface.get_params(car, fingerprint, [], False, False, False)
@@ -62,7 +65,8 @@ class Drive:
   """The car interface with the pedal board and the panda's safety code"""
   def __init__(self, speed=10.0, angle=False):
     self.CP = get_params(angle=angle)
-    self.CI: Any = CarInterface(self.CP)
+    with mock.patch("opendbc.car.honda.nidec_long.Params", None):  # nothing learned before, and nothing saved
+      self.CI: Any = CarInterface(self.CP)
     self.packer = CANPacker(DBC[CAR.HONDA_CIVIC][Bus.pt])
     self.safety = libsafety_py.libsafety
     self.safety.set_safety_hooks(CarParams.SafetyModel.hondaNidec, self.CP.safetyConfigs[-1].safetyParam)
@@ -70,6 +74,7 @@ class Drive:
     self.board = PedalBoard()
     self.v, self.a, self.frame = speed, 0.0, 0
     self.foot, self.connected = IDLE, True
+    self.gear, self.aeb = DRIVE, 0
     self.log = []
 
   def step(self, accel=0.0, state=LongCtrlState.pid, enabled=True):
@@ -78,6 +83,8 @@ class Drive:
     msgs = [self.packer.make_can_msg("ENGINE_DATA", 0, {"XMISSION_SPEED": kph}),
             self.packer.make_can_msg("WHEEL_SPEEDS", 0, {f"WHEEL_SPEED_{w}": kph for w in ("FL", "FR", "RL", "RR")}),
             self.packer.make_can_msg("SCM_FEEDBACK", 0, {"MAIN_ON": 1}),
+            self.packer.make_can_msg(self.CI.CS.gearbox_msg, 0, {"GEAR_SHIFTER": self.gear}),
+            self.packer.make_can_msg("BRAKE_COMMAND", 2, {"COMPUTER_BRAKE": self.aeb, "AEB_REQ_1": self.aeb > 0}),
             # the car sees openpilot's gas as well
             self.packer.make_can_msg("POWERTRAIN_DATA", 0, {"PEDAL_GAS": self.board.gas(self.foot)})]
     if self.frame % 2 == 0:
@@ -97,7 +104,9 @@ class Drive:
     sent = {}
     for addr, dat, bus in sends:
       if addr in (0x1FA, 0x200, 0x30C):
-        assert self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)), f"{self.frame=} {addr=:#x} blocked"
+        # the panda lets the camera's emergency braking through instead
+        blocked = addr == 0x1FA and self.aeb > 0
+        assert self.safety.safety_tx_hook(libsafety_py.make_CANPacket(addr, bus, dat)) != blocked, f"{self.frame=} {addr=:#x} {blocked=}"
         sent[addr] = dat
     if 0x200 in sent and self.connected:
       self.board.receive(sent[0x200])
@@ -220,6 +229,31 @@ class TestNidecPedal(unittest.TestCase):
     d.foot = IDLE
     log = d.run(1, 0.8)
     assert not d.CS.gasPressed and pedal_raw(log)[-1] > 0
+
+  def test_no_gas_against_stock_aeb(self):
+    d = Drive()
+    d.run(3, 0.8)
+    assert d.board.cmd[0] > 0
+    d.aeb = 200
+    log = d.run(1, 0.8)  # openpilot still wants to accelerate
+    assert d.CS.stockAeb and set(pedal_raw(log)) == {0} and d.board.cmd == (0, 0) and d.board.state == 0
+    d.aeb = 0
+    assert pedal_raw(d.run(1, 0.8))[-1] > 0
+
+  def test_gas_only_in_a_forward_gear(self):
+    d = Drive()
+    for gear, forward in ((DRIVE, True), (NEUTRAL, False), (SPORT, True), (REVERSE, False), (LOW, True), (PARK, False), (0, False)):
+      d.gear = gear
+      raw = pedal_raw(d.run(1, 0.8))
+      assert (raw[-1] > 0) == forward and (forward or set(raw) == {0}), gear
+
+  def test_what_the_brake_learned_is_not_gas(self):
+    d = Drive()
+    d.run(3, -1.5)
+    long = d.CI.CC.nidec_long
+    long.nidec_pid.i = 0.4  # weak brakes
+    d.run(0.2, 1.0)
+    assert long.apply_brake_last == 0 and abs(long.nidec_pid.i) < 0.05
 
   def test_openpilots_gas_is_not_the_foot(self):
     d = Drive()

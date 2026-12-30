@@ -298,7 +298,9 @@ static bool honda_tx_hook(const CANPacket_t *msg) {
   if (msg_matches(msg, 0x200U, bus_pt)) {
     const bool violation_1 = longitudinal_gas_checks((int)GET_BYTES_BE(msg, 0, 2), HONDA_PEDAL_LIMITS_1);
     const bool violation_2 = longitudinal_gas_checks((int)GET_BYTES_BE(msg, 2, 2), HONDA_PEDAL_LIMITS_2);
-    if (violation_1 || violation_2) {
+    // no gas against the car's own emergency braking
+    const bool violation_aeb = safety.honda_fwd_brake && ((GET_BYTES_BE(msg, 0, 2) != 0U) || (GET_BYTES_BE(msg, 2, 2) != 0U));
+    if (violation_1 || violation_2 || violation_aeb) {
       tx = false;
     }
   }
