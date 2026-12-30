@@ -18,7 +18,7 @@ BO_ 399 STEER_STATUS: 7 EPS
  SG_ COUNTER : 53|2@0+ (1,0) [0|3] "" EON
  SG_ CHECKSUM : 51|4@0+ (1,0) [0|3] "" EON
 
-CM_ SG_ 228 ANGLE_MODE "civic-nidec-eps v6 firmware only: STEER_TORQUE is a target steering angle in the units of STEER_ANGLE";
-CM_ SG_ 399 ANGLE_MODE_ACTIVE "civic-nidec-eps v6 firmware only: takes STEER_TORQUE as an angle";
+CM_ SG_ 228 ANGLE_MODE "Civic Angle Control firmware only: STEER_TORQUE is a target steering angle in the units of STEER_ANGLE";
+CM_ SG_ 399 ANGLE_MODE_ACTIVE "Civic Angle Control firmware only: takes STEER_TORQUE as an angle";
 
 VAL_ 399 STEER_STATUS 7 "permanent_fault" 6 "tmp_fault" 5 "fault_1" 4 "no_torque_alert_2" 3 "low_speed_lockout" 2 "no_torque_alert_1" 1 "driver_steering" 0 "normal" ;

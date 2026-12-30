@@ -224,7 +224,7 @@ class CarInterface(CarInterfaceBase):
 
   @staticmethod
   def enable_nidec_angle(CP):
-    """Steer by angle. Only for the Civic with civic-nidec-eps v6 firmware: any other EPS takes the angle for a torque, so
+    """Steer by angle. Only for the Civic with Civic Angle Control firmware: any other EPS takes the angle for a torque, so
     the car controller and the panda also wait for the EPS to report that its angle mode is on."""
     assert CP.carFingerprint == CAR.HONDA_CIVIC
     CP.steerControlType = structs.CarParams.SteerControlType.angle

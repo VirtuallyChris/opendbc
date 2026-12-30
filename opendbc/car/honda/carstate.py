@@ -49,7 +49,7 @@ class CarState(CarStateBase):
     self.cruise_setting = 0
     self.v_cruise_pcm_prev = 0
 
-    # civic-nidec-eps v6 firmware: the EPS confirms that it takes angles
+    # Civic Angle Control firmware: the EPS confirms that it takes angles
     self.angle_mode = CP.steerControlType == structs.CarParams.SteerControlType.angle
     self.eps_angle_active = False
     self.angle_mode_requested_frames = 0  # counted by the car controller

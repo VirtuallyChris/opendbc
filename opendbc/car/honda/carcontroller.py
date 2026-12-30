@@ -29,7 +29,7 @@ def process_hud_alert(hud_alert):
 
 
 class NidecAngleSteer:
-  """Target angle for an EPS that closes the loop itself (civic-nidec-eps v6)"""
+  """Target angle for an EPS that closes the loop itself (Civic Angle Control)"""
   def __init__(self, CP):
     self.VM = VehicleModel(CP)  # CarParams values, the ones the safety limits use
     self.apply_angle_last = 0.0

@@ -56,7 +56,7 @@ AVERAGE_ROAD_ROLL = 0.06  # ~3.4 degrees, 6% superelevation. higher actual roll 
 
 
 class NidecAngleParams:
-  """The EPS closes the loop on a steering angle (civic-nidec-eps v6). Same limits as Tesla: lateral accel and jerk through a
+  """The EPS closes the loop on a steering angle (Civic Angle Control). Same limits as Tesla: lateral accel and jerk through a
   vehicle model. Must match HONDA_NIDEC_ANGLE_LIMITS in opendbc/safety/modes/honda.h"""
   ANGLE_LIMITS: AngleSteeringLimits = AngleSteeringLimits(
     384,  # deg, the EPS follows no further
