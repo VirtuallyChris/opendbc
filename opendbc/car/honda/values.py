@@ -3,6 +3,7 @@ from enum import Enum, IntFlag
 
 from opendbc.car import Bus, CarSpecs, DbcDict, PlatformConfig, Platforms, structs, uds
 from opendbc.car.common.conversions import Conversions as CV
+from opendbc.car.lateral import AngleSteeringLimitsVM
 from opendbc.car.docs_definitions import CarFootnote, CarHarness, CarDocs, CarParts, Column
 from opendbc.car.fw_query_definitions import FwQueryConfig, Request, StdQueries, p16
 
@@ -18,7 +19,7 @@ class CarControllerParams:
   # Our controller should still keep the 2 second average above
   # -3.5 m/s^2 as per planner limits
   NIDEC_ACCEL_MIN = -4.0  # m/s^2
-  NIDEC_ACCEL_MAX = 1.6  # m/s^2, lower than 2.0 m/s^2 for tuning reasons
+  NIDEC_ACCEL_MAX = 2.0  # m/s^2, the learned speed-channel ceiling replaces the artificial 1.6 (nidec_long.py)
 
   NIDEC_ACCEL_LOOKUP_BP = [-1., 0., .6]
   NIDEC_ACCEL_LOOKUP_V = [-4.8, 0., 2.0]
@@ -61,12 +62,38 @@ class CarControllerParams:
       self.STEER_MAX = 2560
 
 
+class NidecAngleParams:
+  """The EPS closes the loop on a steering angle (Civic Angle Control). Same limits as Tesla: lateral accel and jerk through a
+  vehicle model. Must match HONDA_NIDEC_ANGLE_LIMITS in opendbc/safety/modes/honda.h"""
+  ANGLE_LIMITS: AngleSteeringLimitsVM = AngleSteeringLimitsVM(
+    384,  # deg, the EPS follows no further
+    MAX_ANGLE_RATE=3,  # deg/10ms frame. The EPS turns the wheel at 200 deg/s, leave it room to catch up
+  )
+  STEER_STEP = 1  # 100 Hz
+  CONFIRM_FRAMES = 50  # the EPS answers the first request within 2
+
+  # Hands on the wheel, in STEER_TORQUE_SENSOR units. The EPS weakens from 1180 by itself, down to nothing at 3550. Past that it
+  # counts an angle against the driver as a fault, so let go of the wheel before. Not much before: in a tight turn the wheel's own
+  # inertia gets close to 3000 in the sim.
+  DRIVER_OVERRIDE = 3000
+  DRIVER_OVERRIDE_FRAMES = 3
+  DRIVER_RELEASED = 1200
+  DRIVER_RELEASED_FRAMES = 10
+
+  # The panda sends back the messages it blocks. After one, its limits start over from the wheel, and so must openpilot, or one lost
+  # message would leave every later one blocked
+  RESYNC_FRAMES = 15  # messages that were already on their way still come back after that
+  BLOCKED_COST = 2  # against 1 per frame in which nothing came back
+  BLOCKED_FAULT = 60  # 0.3 s of nothing but blocked messages
+
+
 class HondaSafetyFlags(IntFlag):
   ALT_BRAKE = 1
   BOSCH_LONG = 2
   NIDEC_ALT = 4
   RADARLESS = 8
   BOSCH_CANFD = 16
+  NIDEC_ANGLE = 64
 
 
 class HondaFlags(IntFlag):

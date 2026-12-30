@@ -1,12 +1,13 @@
+import math
 import numpy as np
 from collections import defaultdict
 
 from opendbc.can import CANDefine, CANParser
-from opendbc.car import Bus, create_button_events, structs
+from opendbc.car import Bus, DT_CTRL, create_button_events, structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.honda.hondacan import CanBus
 from opendbc.car.honda.values import CAR, DBC, STEER_THRESHOLD, HondaFlags, CruiseButtons, CruiseSettings, \
-                                                 GearShifter, CarControllerParams
+                                                 GearShifter, CarControllerParams, NidecAngleParams
 from opendbc.car.interfaces import CarStateBase
 
 TransmissionType = structs.CarParams.TransmissionType
@@ -18,6 +19,8 @@ SETTINGS_BUTTONS_DICT = {CruiseSettings.DISTANCE: ButtonType.gapAdjustCruise, Cr
 
 
 class CarState(CarStateBase):
+  PANDA_BLOCKED_BUS_OFFSET = 192  # CAN_REJECTED_BUS_OFFSET in openpilot's pandad
+
   def __init__(self, CP):
     super().__init__(CP)
     can_define = CANDefine(DBC[CP.carFingerprint][Bus.pt])
@@ -44,11 +47,48 @@ class CarState(CarStateBase):
     self.cruise_setting = 0
     self.v_cruise_pcm_prev = 0
 
+    # Civic Angle Control firmware: the EPS confirms that it takes angles
+    self.angle_mode = CP.steerControlType == structs.CarParams.SteerControlType.angle
+    self.eps_angle_active = False
+    self.angle_mode_requested_frames = 0  # counted by the car controller
+
+    # angle mode: steering messages the panda blocked
+    self.steer_resync = False  # the car controller starts over
+    self.steer_resync_frames = 0
+    self.steer_blocked = 0
+    self.steer_blocked_fault = False
+
+    # Nidec longitudinal (nidec_long.py): low-speed snap workaround, set by the car controller
+    self.long_active = False
+    self.plan_accel = 0.0
+    self.v_ego_prev = 0.0
+    # applied pedal (GAS_PEDAL_2 or GAS_PEDAL, whichever the car sends) and engine speed
+    self.car_gas = 0.0
+    self.car_gas_available = False
+    self.engine_rpm = 0.0
+
     # When available we use cp.vl["CAR_SPEED"]["ROUGH_CAR_SPEED_2"] to populate vEgoCluster
     # However, on cars without a digital speedometer this is not always present (HRV, FIT, CRV 2016, ILX and RDX)
     self.dash_speed_seen = False
     self.is_metric = False
     self.v_cruise_factor = 1.
+
+  def update_steer_blocked(self, cp_blocked) -> bool:
+    # only messages that asked for steering, the panda also blocks everything while the car starts
+    blocked = int(sum(cp_blocked.vl_all["STEERING_CONTROL"]["STEER_TORQUE_REQUEST"]))
+    self.steer_resync_frames = max(self.steer_resync_frames - 1, 0)
+    self.steer_resync = blocked > 0 and self.steer_resync_frames == 0
+    if self.steer_resync:
+      self.steer_resync_frames = NidecAngleParams.RESYNC_FRAMES
+
+    # a few at a time are normal: when the driver takes over, the panda stops steering a little before openpilot
+    step = NidecAngleParams.BLOCKED_COST * blocked if blocked else -1
+    self.steer_blocked = min(max(self.steer_blocked + step, 0), NidecAngleParams.BLOCKED_FAULT)
+    if self.steer_blocked >= NidecAngleParams.BLOCKED_FAULT:
+      self.steer_blocked_fault = True
+    elif self.steer_blocked == 0:
+      self.steer_blocked_fault = False
+    return self.steer_blocked_fault
 
   def update(self, can_parsers) -> structs.CarState:
     cp = can_parsers[Bus.pt]
@@ -80,8 +120,19 @@ class CarState(CarStateBase):
     v_wheel = sum([cp.vl["WHEEL_SPEEDS"][f"WHEEL_SPEED_{s}"] for s in ("FL", "FR", "RL", "RR")]) / 4.0 * CV.KPH_TO_MS
     v_weight = float(np.interp(v_wheel, v_weight_bp, v_weight_v))
     ret.vEgoRaw = (1. - v_weight) * cp.vl["ENGINE_DATA"]["XMISSION_SPEED"] * CV.KPH_TO_MS * self.CP.wheelSpeedFactor + v_weight * v_wheel
-    ret.vEgo, ret.aEgo = self.update_speed_kf(ret.vEgoRaw)
-    ret.standstill = cp.vl["ENGINE_DATA"]["XMISSION_SPEED"] < 1e-5
+    if self.CP.flags & HondaFlags.BOSCH:
+      ret.vEgo, ret.aEgo = self.update_speed_kf(ret.vEgoRaw)
+      ret.standstill = cp.vl["ENGINE_DATA"]["XMISSION_SPEED"] < 1e-5
+    else:
+      # Nidec openpilot long: the wheel speeds snap to zero below ~0.3 m/s with the car still rolling. While
+      # braking toward a stop, carry the speed down along the plan instead (long_active/plan_accel are set
+      # by the car controller, see nidec_long.py)
+      if ret.vEgoRaw < 1e-5 and self.plan_accel < 1e-3 and self.long_active:
+        self.v_ego_prev = max(self.v_ego_prev + self.plan_accel * DT_CTRL, 0.0)
+      else:
+        self.v_ego_prev = ret.vEgoRaw
+      ret.vEgo, ret.aEgo = self.update_speed_kf(self.v_ego_prev)
+      ret.standstill = self.v_ego_prev < 1e-5
 
     # doorOpen is true if we can find any door open, but signal locations vary, and we may only see the driver's door
     # TODO: Test the eight Nidec cars without SCM signals for driver's door state, may be able to consolidate further
@@ -111,6 +162,12 @@ class CarState(CarStateBase):
     if (self.CP.carFingerprint == CAR.ACURA_MDX_4G) and (steer_status == "TJA_LOW_SPEED_LOCKOUT"):
       ret.steerFaultPermanent = False
       ret.steerFaultTemporary = False
+
+    if self.angle_mode:
+      self.eps_angle_active = bool(cp.vl["STEER_STATUS"]["ANGLE_MODE_ACTIVE"])
+      # any other EPS would take the angle for a torque, so there is no steering without its confirmation
+      ret.steerFaultTemporary |= not self.eps_angle_active and self.angle_mode_requested_frames > NidecAngleParams.CONFIRM_FRAMES
+      ret.steerFaultTemporary |= self.update_steer_blocked(can_parsers[Bus.loopback])
 
     # All Honda EPS cut off slightly above standstill, some much higher
     # Don't alert in the near-standstill range, but alert for per-vehicle configured minimums above that
@@ -193,6 +250,9 @@ class CarState(CarStateBase):
         self.brake_switch_prev = brake_switch
       ret.brakePressed = (cp.vl["POWERTRAIN_DATA"]["BRAKE_PRESSED"] != 0) or self.brake_switch_active
 
+    if self.CP.flags & HondaFlags.NIDEC:
+      ret.deprecated.brake = cp.vl["VSA_STATUS"]["USER_BRAKE"]  # how hard the driver brakes, only for looking at drives
+
     ret.cruiseState.enabled = cp.vl["POWERTRAIN_DATA"]["ACC_STATUS"] != 0
     ret.cruiseState.available = bool(cp.vl[self.car_state_scm_msg]["MAIN_ON"])
 
@@ -209,6 +269,15 @@ class CarState(CarStateBase):
       ret.stockFcw = cp_cam.vl["BRAKE_COMMAND"]["FCW"] != 0
       self.acc_hud = cp_cam.vl["ACC_HUD"]
       self.stock_brake = cp_cam.vl["BRAKE_COMMAND"]
+      self.engine_rpm = max(cp.vl["ENGINE_DATA"]["ENGINE_RPM"], cp.vl["POWERTRAIN_DATA"]["ENGINE_RPM"])
+      for msg in ("GAS_PEDAL_2", "GAS_PEDAL"):
+        state = cp.message_states.get(cp.dbc.name_to_msg[msg].address) if msg in cp.dbc.name_to_msg else None
+        if state is not None and len(state.timestamps) > 0:
+          self.car_gas = cp.vl[msg]["CAR_GAS"]
+          self.car_gas_available = True
+          break
+      else:
+        self.car_gas_available = False
     if self.CP.flags & HondaFlags.BOSCH_RADARLESS:
       self.lkas_hud = cp_cam.vl["LKAS_HUD"]
 
@@ -227,10 +296,19 @@ class CarState(CarStateBase):
 
   def get_can_parsers(self, CP):
     parsers = {
-      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).pt),
+      # Nidec: the applied pedal is on GAS_PEDAL_2 or GAS_PEDAL depending on the car; NaN frequency so a
+      # missing one doesn't count against canValid
+      Bus.pt: CANParser(DBC[CP.carFingerprint][Bus.pt],
+                        [] if CP.flags & HondaFlags.BOSCH else [("GAS_PEDAL_2", math.nan), ("GAS_PEDAL", math.nan)],
+                        CanBus(CP).pt),
       Bus.cam: CANParser(DBC[CP.carFingerprint][Bus.pt], [], CanBus(CP).camera),
     }
     if CP.flags & HondaFlags.HAS_BSM:
       parsers[Bus.body] = CANParser(DBC[CP.carFingerprint][Bus.body], [], CanBus(CP).radar)
+    if self.angle_mode:
+      parsers[Bus.loopback] = CANParser(DBC[CP.carFingerprint][Bus.pt], [("STEERING_CONTROL", math.nan)],
+                                        CanBus(CP).lkas + self.PANDA_BLOCKED_BUS_OFFSET)
+      # only some of the messages are blocked, so their counter jumps
+      parsers[Bus.loopback].message_states[0xE4].ignore_counter = True
 
     return parsers

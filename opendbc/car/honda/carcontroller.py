@@ -3,74 +3,14 @@ import numpy as np
 from opendbc.can import CANPacker
 from opendbc.car import Bus, DT_CTRL, rate_limit, make_tester_present_msg, structs
 from opendbc.car.honda import hondacan
-from opendbc.car.honda.values import CAR, CruiseButtons, HondaFlags, CarControllerParams
+from opendbc.car.honda.nidec_long import NidecLongController
+from opendbc.car.honda.values import CAR, CruiseButtons, HondaFlags, CarControllerParams, HondaSafetyFlags, NidecAngleParams
 from opendbc.car.interfaces import CarControllerBase
+from opendbc.car.lateral import apply_steer_angle_limits_vm, get_max_angle_delta_vm, get_max_angle_vm
+from opendbc.car.vehicle_model import VehicleModel
 
 VisualAlert = structs.CarControl.HUDControl.VisualAlert
 LongCtrlState = structs.CarControl.Actuators.LongControlState
-
-
-def compute_gb_honda_bosch(accel, speed):
-  # TODO returns 0s, is unused
-  return 0.0, 0.0
-
-
-def compute_gb_honda_nidec(accel, speed):
-  creep_brake = 0.0
-  creep_speed = 2.3
-  creep_brake_value = 0.15
-  if speed < creep_speed:
-    creep_brake = (creep_speed - speed) / creep_speed * creep_brake_value
-  gb = float(accel) / 4.8 - creep_brake
-  return np.clip(gb, 0.0, 1.0), np.clip(-gb, 0.0, 1.0)
-
-
-def compute_gas_brake(accel, speed, CP):
-  if CP.flags & HondaFlags.BOSCH:
-    return compute_gb_honda_bosch(accel, speed)
-  else:
-    return compute_gb_honda_nidec(accel, speed)
-
-
-# TODO not clear this does anything useful
-def actuator_hysteresis(brake, braking, brake_steady):
-  # hyst params
-  brake_hyst_on = 0.02    # to activate brakes exceed this value
-  brake_hyst_off = 0.005  # to deactivate brakes below this value
-  brake_hyst_gap = 0.01   # don't change brake command for small oscillations within this value
-
-  # *** hysteresis logic to avoid brake blinking. go above 0.1 to trigger
-  if (brake < brake_hyst_on and not braking) or brake < brake_hyst_off:
-    brake = 0.
-  braking = brake > 0.
-
-  # for small brake oscillations within brake_hyst_gap, don't change the brake command
-  if brake == 0.:
-    brake_steady = 0.
-  elif brake > brake_steady + brake_hyst_gap:
-    brake_steady = brake - brake_hyst_gap
-  elif brake < brake_steady - brake_hyst_gap:
-    brake_steady = brake + brake_hyst_gap
-  brake = brake_steady
-
-  return brake, braking, brake_steady
-
-
-def brake_pump_hysteresis(apply_brake, apply_brake_last, last_pump_ts, ts):
-  pump_on = False
-
-  # reset pump timer if:
-  # - there is an increment in brake request
-  # - we are applying steady state brakes and we haven't been running the pump
-  #   for more than 20s (to prevent pressure bleeding)
-  if apply_brake > apply_brake_last or (ts - last_pump_ts > 20. and apply_brake > 0):
-    last_pump_ts = ts
-
-  # once the pump is on, run it for at least 0.2s
-  if ts - last_pump_ts < 0.2 and apply_brake > 0:
-    pump_on = True
-
-  return pump_on, last_pump_ts
 
 
 def process_hud_alert(hud_alert):
@@ -87,6 +27,50 @@ def process_hud_alert(hud_alert):
   return alert_fcw, alert_steer_required
 
 
+class NidecAngleSteer:
+  """Target angle for an EPS that closes the loop itself (Civic Angle Control)"""
+  def __init__(self, CP):
+    self.VM = VehicleModel(CP)  # CarParams values, the ones the safety limits use
+    self.apply_angle_last = 0.0
+    self.steering = False
+    self.override = False
+    self.override_frames = 0
+    self.released_frames = 0
+
+  def update_override(self, driver_torque: float) -> bool:
+    self.override_frames = self.override_frames + 1 if abs(driver_torque) > NidecAngleParams.DRIVER_OVERRIDE else 0
+    self.released_frames = self.released_frames + 1 if abs(driver_torque) < NidecAngleParams.DRIVER_RELEASED else 0
+    if self.override_frames >= NidecAngleParams.DRIVER_OVERRIDE_FRAMES:
+      self.override = True
+    elif self.released_frames >= NidecAngleParams.DRIVER_RELEASED_FRAMES:
+      self.override = False
+    return self.override
+
+  def update(self, CC, CS) -> tuple[bool, int]:
+    """(steer, target angle in CAN units)"""
+    # Like Tesla's EPS, let go when the driver takes over and pick up from wherever the wheel is once they let go
+    override = self.update_override(CS.out.steeringTorque)
+    lat_active = CC.latActive and CS.eps_angle_active and not override
+    v_ego_raw = max(CS.out.vEgoRaw, 1)
+    if not self.steering or CS.steer_resync:
+      # start from where the wheel is. In a turn harder than the limits allow, wait for the driver to come out of it
+      self.apply_angle_last = float(np.clip(CS.out.steeringAngleDeg, -NidecAngleParams.ANGLE_LIMITS.STEER_ANGLE_MAX,
+                                            NidecAngleParams.ANGLE_LIMITS.STEER_ANGLE_MAX))
+      lat_active = lat_active and abs(self.apply_angle_last) <= get_max_angle_vm(v_ego_raw, self.VM, NidecAngleParams)
+    self.steering = lat_active
+
+    apply_angle = apply_steer_angle_limits_vm(CC.actuators.steeringAngleDeg, self.apply_angle_last, v_ego_raw,
+                                              CS.out.steeringAngleDeg, lat_active, NidecAngleParams, self.VM)
+    if lat_active:
+      # the lateral accel limit moves with speed, don't jump along with it
+      max_delta = min(get_max_angle_delta_vm(v_ego_raw, self.VM, NidecAngleParams), NidecAngleParams.ANGLE_LIMITS.MAX_ANGLE_RATE)
+      apply_angle = rate_limit(apply_angle, self.apply_angle_last, -max_delta, max_delta)
+    self.apply_angle_last = float(apply_angle)
+    CS.angle_mode_requested_frames += 1
+    # STEER_ANGLE is 0.1 deg and positive when steering right
+    return lat_active, round(-10 * self.apply_angle_last) if lat_active else 0
+
+
 class CarController(CarControllerBase):
   def __init__(self, dbc_names, CP):
     super().__init__(dbc_names, CP)
@@ -94,12 +78,8 @@ class CarController(CarControllerBase):
     self.params = CarControllerParams(CP)
     self.CAN = hondacan.CanBus(CP)
     self.tja_control = bool(CP.flags & HondaFlags.BOSCH_TJA_CONTROL)
-
-    self.braking = False
-    self.brake_steady = 0.
-    self.brake_last = 0.
-    self.apply_brake_last = 0
-    self.last_pump_ts = 0.
+    self.angle_steer = NidecAngleSteer(CP) if CP.safetyConfigs[-1].safetyParam & HondaSafetyFlags.NIDEC_ANGLE else None
+    self.nidec_long = NidecLongController(CP, self.params) if not CP.flags & HondaFlags.BOSCH else None
     self.stopping_counter = 0
 
     self.accel = 0.0
@@ -114,23 +94,12 @@ class CarController(CarControllerBase):
     hud_v_cruise = hud_control.setSpeed / CS.v_cruise_factor if hud_control.speedVisible else 255
     pcm_cancel_cmd = CC.cruiseControl.cancel
 
-    if CC.longActive:
-      accel = actuators.accel
-      gas, brake = compute_gas_brake(actuators.accel, CS.out.vEgo, self.CP)
-    else:
-      accel = 0.0
-      gas, brake = 0.0, 0.0
+    accel = actuators.accel if CC.longActive else 0.0
 
     # *** rate limit steer ***
     limited_torque = rate_limit(actuators.torque, self.last_torque, -self.params.STEER_DELTA_DOWN * DT_CTRL,
                                 self.params.STEER_DELTA_UP * DT_CTRL)
     self.last_torque = limited_torque
-
-    # *** apply brake hysteresis ***
-    pre_limit_brake, self.braking, self.brake_steady = actuator_hysteresis(brake, self.braking, self.brake_steady)
-
-    # *** rate limit after the enable check ***
-    self.brake_last = rate_limit(pre_limit_brake, self.brake_last, -2., DT_CTRL)
 
     # vehicle hud display, wait for one update from 10Hz 0x304 msg
     alert_fcw, alert_steer_required = process_hud_alert(hud_control.visualAlert)
@@ -149,36 +118,20 @@ class CarController(CarControllerBase):
         can_sends.append(make_tester_present_msg(0x18DAB0F1, 1, suppress_response=True))
 
     # Send steering command.
-    can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_torque, CC.latActive, self.tja_control))
-
-    # wind brake from air resistance decel at high speed
-    wind_brake = np.interp(CS.out.vEgo, [0.0, 2.3, 35.0], [0.001, 0.002, 0.15])
-    # all of this is only relevant for HONDA NIDEC
-    max_accel = np.interp(CS.out.vEgo, self.params.NIDEC_MAX_ACCEL_BP, self.params.NIDEC_MAX_ACCEL_V)
-    # TODO this 1.44 is just to maintain previous behavior
-    pcm_speed_BP = [-wind_brake,
-                    -wind_brake * (3 / 4),
-                    0.0,
-                    0.5]
-    # The Honda ODYSSEY seems to have different PCM_ACCEL
-    # msgs, is it other cars too?
-    if not CC.longActive:
-      pcm_speed = 0.0
-      pcm_accel = int(0.0)
-    elif self.CP.flags & HondaFlags.NIDEC_ALT_PCM_ACCEL:
-      pcm_speed_V = [0.0,
-                     np.clip(CS.out.vEgo - 3.0, 0.0, 100.0),
-                     np.clip(CS.out.vEgo + 0.0, 0.0, 100.0),
-                     np.clip(CS.out.vEgo + 5.0, 0.0, 100.0)]
-      pcm_speed = float(np.interp(gas - brake, pcm_speed_BP, pcm_speed_V))
-      pcm_accel = int(1.0 * self.params.NIDEC_GAS_MAX)
+    if self.angle_steer is not None:
+      steer_active, apply_angle = self.angle_steer.update(CC, CS)
+      can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_angle, steer_active, self.tja_control, angle_mode=True))
     else:
-      pcm_speed_V = [0.0,
-                     np.clip(CS.out.vEgo - 2.0, 0.0, 100.0),
-                     np.clip(CS.out.vEgo + 2.0, 0.0, 100.0),
-                     np.clip(CS.out.vEgo + 5.0, 0.0, 100.0)]
-      pcm_speed = float(np.interp(gas - brake, pcm_speed_BP, pcm_speed_V))
-      pcm_accel = int(np.clip((accel / 1.44) / max_accel, 0.0, 1.0) * self.params.NIDEC_GAS_MAX)
+      can_sends.append(hondacan.create_steering_control(self.packer, self.CAN, apply_torque, CC.latActive, self.tja_control))
+
+    # Nidec longitudinal: PCM_SPEED/PCM_GAS for ACC_HUD and the brake command (see nidec_long.py)
+    pcm_speed, pcm_gas, brake_cmd = 0.0, 0, None
+    if self.nidec_long is not None:
+      # carstate uses these to bridge the wheel speed sensors' snap to zero while stopping
+      CS.long_active = bool(CC.longActive)
+      CS.plan_accel = float(actuators.accel)
+      send_brake = self.CP.openpilotLongitudinalControl and self.frame % 2 == 0
+      pcm_speed, pcm_gas, brake_cmd = self.nidec_long.update(CC, CS, self.frame, send_brake)
 
     if not self.CP.openpilotLongitudinalControl:
       if self.frame % 2 == 0 and not (self.CP.flags & (HondaFlags.BOSCH_RADARLESS | HondaFlags.BOSCH_CANFD)):
@@ -192,8 +145,6 @@ class CarController(CarControllerBase):
     else:
       # Send gas and brake commands.
       if self.frame % 2 == 0:
-        ts = self.frame * DT_CTRL
-
         if self.CP.flags & HondaFlags.BOSCH:
           self.accel = float(np.clip(accel, self.params.BOSCH_ACCEL_MIN, self.params.BOSCH_ACCEL_MAX))
           self.gas = float(np.interp(accel, self.params.BOSCH_GAS_LOOKUP_BP, self.params.BOSCH_GAS_LOOKUP_V))
@@ -202,23 +153,19 @@ class CarController(CarControllerBase):
           self.stopping_counter = self.stopping_counter + 1 if stopping else 0
           can_sends.extend(hondacan.create_acc_commands(self.packer, self.CAN, CC.enabled, CC.longActive, self.accel, self.gas,
                                                         self.stopping_counter, self.CP))
-        else:
-          apply_brake = np.clip(self.brake_last - wind_brake, 0.0, 1.0)
-          apply_brake = int(np.clip(apply_brake * self.params.NIDEC_BRAKE_MAX, 0, self.params.NIDEC_BRAKE_MAX - 1))
-          pump_on, self.last_pump_ts = brake_pump_hysteresis(apply_brake, self.apply_brake_last, self.last_pump_ts, ts)
-
-          pcm_override = True
+        elif brake_cmd is not None:
+          apply_brake, pump_on, pcm_override = brake_cmd
           can_sends.append(hondacan.create_brake_command(self.packer, self.CAN, apply_brake, pump_on,
                                                          pcm_override, pcm_cancel_cmd, alert_fcw, CS.stock_brake))
-          self.apply_brake_last = apply_brake
           self.brake = apply_brake / self.params.NIDEC_BRAKE_MAX
 
     # Send dashboard UI commands.
     if self.frame % 10 == 0:
       if self.CP.openpilotLongitudinalControl:
         # On Nidec, this also controls longitudinal positive acceleration
-        can_sends.append(hondacan.create_acc_hud(self.packer, self.CAN.pt, self.CP, CC.enabled, pcm_speed, pcm_accel,
-                                                 hud_control, hud_v_cruise, CS.is_metric, CS.acc_hud))
+        speed_control = self.nidec_long is not None and self.nidec_long.launch_active
+        can_sends.append(hondacan.create_acc_hud(self.packer, self.CAN.pt, self.CP, CC.enabled, pcm_speed, pcm_gas,
+                                                 hud_control, hud_v_cruise, CS.is_metric, CS.acc_hud, speed_control))
 
       steering_available = CS.out.cruiseState.available and CS.out.vEgo > max(self.params.STEER_GLOBAL_MIN_SPEED, self.CP.minSteerSpeed)
       can_sends.extend(hondacan.create_lkas_hud(self.packer, self.CAN.lkas, self.CP, hud_control, CC.latActive,
@@ -230,9 +177,10 @@ class CarController(CarControllerBase):
           can_sends.append(hondacan.create_radar_hud(self.packer, self.CAN.pt))
         if self.CP.carFingerprint == CAR.HONDA_CIVIC_BOSCH:
           can_sends.append(hondacan.create_legacy_brake_command(self.packer, self.CAN.pt))
-        if not (self.CP.flags & HondaFlags.BOSCH):
+        if self.nidec_long is not None:
           self.speed = pcm_speed
-          self.gas = pcm_accel / self.params.NIDEC_GAS_MAX
+          self.gas = pcm_gas / self.params.NIDEC_GAS_MAX
+          self.accel = float(self.nidec_long.accel)
 
     new_actuators = actuators.as_builder()
     new_actuators.speed = self.speed
@@ -241,6 +189,8 @@ class CarController(CarControllerBase):
     new_actuators.brake = self.brake
     new_actuators.torque = self.last_torque
     new_actuators.torqueOutputCan = apply_torque
+    if self.angle_steer is not None:
+      new_actuators.steeringAngleDeg = self.angle_steer.apply_angle_last
 
     self.frame += 1
     return new_actuators, can_sends

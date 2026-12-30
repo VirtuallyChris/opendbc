@@ -1,7 +1,9 @@
 BO_ 228 STEERING_CONTROL: 5 ADAS
  SG_ STEER_TORQUE : 7|16@0- (1,0) [-3840|3840] "" EPS
  SG_ STEER_TORQUE_REQUEST : 23|1@0+ (1,0) [0|1] "" EPS
- SG_ SET_ME_X00 : 22|7@0+ (1,0) [0|127] "" EPS
+ SG_ SET_ME_X00 : 22|2@0+ (1,0) [0|3] "" EPS
+ SG_ ANGLE_MODE : 20|1@0+ (1,0) [0|1] "" EPS
+ SG_ SET_ME_X00_3 : 19|4@0+ (1,0) [0|15] "" EPS
  SG_ SET_ME_X00_2 : 31|8@0+ (1,0) [0|0] "" EPS
  SG_ COUNTER : 37|2@0+ (1,0) [0|3] "" EPS
  SG_ CHECKSUM : 35|4@0+ (1,0) [0|15] "" EPS
@@ -12,7 +14,11 @@ BO_ 399 STEER_STATUS: 7 EPS
  SG_ STEER_STATUS : 39|4@0+ (1,0) [0|15] "" EON
  SG_ STEER_CONTROL_ACTIVE : 35|1@0+ (1,0) [0|1] "" EON
  SG_ STEER_CONFIG_INDEX : 43|4@0+ (1,0) [0|15] "" EON
+ SG_ ANGLE_MODE_ACTIVE : 45|1@0+ (1,0) [0|1] "" EON
  SG_ COUNTER : 53|2@0+ (1,0) [0|3] "" EON
  SG_ CHECKSUM : 51|4@0+ (1,0) [0|3] "" EON
+
+CM_ SG_ 228 ANGLE_MODE "Civic Angle Control firmware only: STEER_TORQUE is a target steering angle in the units of STEER_ANGLE";
+CM_ SG_ 399 ANGLE_MODE_ACTIVE "Civic Angle Control firmware only: takes STEER_TORQUE as an angle";
 
 VAL_ 399 STEER_STATUS 7 "permanent_fault" 6 "tmp_fault" 5 "fault_1" 4 "no_torque_alert_2" 3 "low_speed_lockout" 2 "no_torque_alert_1" 1 "driver_steering" 0 "normal" ;

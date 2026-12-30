@@ -85,9 +85,9 @@ class CarInterface(CarInterfaceBase):
       if ret.flags & HondaFlags.BOSCH_RADARLESS:
         ret.stopAccel = CarControllerParams.BOSCH_ACCEL_MIN  # stock uses -4.0 m/s^2 once stopped but limited by safety model
     else:
-      # default longitudinal tuning for all hondas
-      ret.longitudinalTuning.kiBP = [0., 5., 35.]
-      ret.longitudinalTuning.kiV = [1.2, 0.8, 0.5]
+      # Nidec: the tracking integral (upstream kiV [1.2, 0.8, 0.5]) runs in the car controller against the
+      # delayed plan (nidec_long.py), so longcontrol stays feedforward-only
+      ret.longitudinalActuatorDelay = 0.25 # s
 
     # Disable control if EPS mod detected
     for fw in car_fw:
@@ -208,6 +208,14 @@ class CarInterface(CarInterfaceBase):
     ret.radarDelay = 0.1
 
     return ret
+
+  @staticmethod
+  def enable_nidec_angle(CP):
+    """Steer by angle. Only for the Civic with Civic Angle Control firmware: any other EPS takes the angle for a torque, so
+    the car controller and the panda also wait for the EPS to report that its angle mode is on."""
+    assert CP.carFingerprint == CAR.HONDA_CIVIC
+    CP.steerControlType = structs.CarParams.SteerControlType.angle
+    CP.safetyConfigs[-1].safetyParam |= HondaSafetyFlags.NIDEC_ANGLE.value
 
   @staticmethod
   def init(CP, can_recv, can_send, communication_control=None):
