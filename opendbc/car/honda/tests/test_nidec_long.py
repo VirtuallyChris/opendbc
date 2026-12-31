@@ -8,9 +8,9 @@ from unittest.mock import patch
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.honda.interface import CarInterface
 from opendbc.car.honda.nidec_long import LEARNED_VERSION, LEARNED_WRONG_IN_V1, NIDEC_AVERAGE_FACTOR_MIN, NIDEC_BRAKE_EASE_SHARE, \
-                                            NIDEC_BREAK_WAIT_TICKS, NIDEC_GAS_BANDS, NIDEC_GAS_PID_REF_DELAY_S, NIDEC_LAUNCH_KICK_TICKS, NIDEC_LAUNCH_ROLL_BP, \
+                                            NIDEC_BREAK_WAIT_TICKS, NIDEC_GAS_BANDS, NIDEC_GAS_PID_REF_DELAY_S, NIDEC_LAUNCH_GAS_TOP, NIDEC_LAUNCH_KICK_TICKS, \
                                             NIDEC_PID_POS_LIMIT, NIDEC_SPEED_BANDS, \
-                                            NIDEC_TAP_HOLD_TICKS, LearnedStore, NidecLongController, migrate
+                                            NIDEC_TAP_HOLD_TICKS, PLAN_T_IDXS, LearnedStore, NidecLongController, migrate
 from opendbc.car.honda.nidec_long_helpers import NIDEC_BRAKE_ACCEL_SCALE, NIDEC_BRAKE_BANDS, NIDEC_REOPEN_LEAD, NIDEC_REOPEN_S, NidecReopen, \
                                                     NidecTapRelease, nidec_throttle_needed
 from opendbc.car.honda.values import CAR, CarControllerParams
@@ -405,19 +405,10 @@ class TestNidecLong(unittest.TestCase):
     assert controller._overshoot(0.9, 0.4) == 0.0
 
   def test_rolling_back_does_not_take_the_launch_gas_away(self):
-    controller = make_controller()
-    CS = FakeCS()
-    gas = []
     # wheel speeds have no sign: standing, rolling back, through zero, moving off
-    for i, v in enumerate([0.0] * 50 + [0.5] * 50 + [0.0] * 30 + [0.5] * 50):
-      CC = structs.CarControl.new_message()
-      CC.enabled = CC.longActive = True
-      CC.actuators.accel = 1.2
-      CC.actuators.longControlState = LongCtrlState.pid
-      CS.out.vEgo = CS.out.vEgoRaw = v
-      gas.append(controller.update(CC, CS, i, i % 2 == 0)[1])
-    assert controller.launch_active
-    assert min(gas) == max(gas) > 120
+    back = [gas for _, gas in self.launch(1.2, [0.0] * 50 + [0.5] * 50 + [0.0] * 30 + [0.5] * 50, a_ego=1.2)]
+    assert back == [gas for _, gas in self.launch(1.2, [0.0] * 50 + [0.5] * 130, a_ego=1.2)]
+    assert min(back) > 110
 
   @staticmethod
   def launch(accel, speeds, plan=None, a_ego=0.0):
@@ -490,16 +481,34 @@ class TestNidecLong(unittest.TestCase):
       gas.append(controller.update(CC, CS, i, i % 2 == 0)[1])
     return gas[50:], controller
 
-  def test_the_civic_gets_full_gas_only_once_it_rolls(self):
+  def test_the_civic_gets_a_burst_and_a_dip_before_the_rest_of_the_gas(self):
+    (burst, burst_end), (dip, dip_end), _ = NIDEC_LAUNCH_GAS_TOP[CAR.HONDA_CIVIC]
     speeds = [0.0] * 80 + [i * 0.02 for i in range(400)]
     gas, controller = self.launch_gas(CAR.HONDA_CIVIC, speeds)
-    waiting = [g for g, v in zip(gas, speeds, strict=True) if v < NIDEC_LAUNCH_ROLL_BP[0]]
-    assert 140 <= max(waiting) <= 150
-    assert max(gas) == 198
+    off = next(i for i, g in enumerate(gas) if g > 0)  # the brake is off
+    burst_end, dip_end = (off + round(t * 100) for t in (burst_end, dip_end))
+    assert set(gas[off:burst_end - 1]) == {burst}
+    assert max(gas[burst_end + 1:dip_end - 1]) <= dip
+    assert min(gas[burst_end + 1:dip_end - 1]) >= 100  # less is no torque to the PCM
+    assert min(gas[dip_end + 15:]) > 190
     assert not controller.launch_rolling_off
-    assert max(b - a for a, b in zip(gas[60:], gas[61:], strict=False)) <= 7  # no step where it lets go
+    # a downhill start is out of the launch window (1.5 m/s) before the dip is over
+    fast = self.launch_gas(CAR.HONDA_CIVIC, [0.0] * 30 + [min(i * 0.05, 2.5) for i in range(200)])[0]
+    assert max(fast[burst_end + 1:dip_end - 1]) <= dip < fast[dip_end + 20]
     # other cars keep what they had
     assert max(g for g, v in zip(self.launch_gas(CAR.HONDA_PILOT, speeds)[0], speeds, strict=True) if v < 1.0) == 198
+
+  def test_the_burst_is_for_the_plan_two_seconds_ahead(self):
+    plan = [0.2 + 1.8 * min(t / 2.0, 1.0) for t in PLAN_T_IDXS]
+    controller = make_controller()
+    assert controller._launch_gas(0.2, 0.0) < 120
+    controller.plan_accels = plan
+    assert controller._launch_gas(0.2, 0.0) > 190
+    controller.launch_gas_ticks = 100
+    assert controller._launch_gas(0.2, 0.0) < 120
+    controller.launch_gas_ticks = 0
+    controller.plan_accels = [0.3] * len(plan)  # a gentle start has none
+    assert controller._launch_gas(0.2, 0.0) < 120
 
   def test_the_civic_gets_more_launch_gas_uphill_or_when_stuck(self):
     waiting = [0.0] * 100

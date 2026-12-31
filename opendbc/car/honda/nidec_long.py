@@ -163,8 +163,12 @@ NIDEC_LAUNCH_SCALE_MAX = 2.0
 # The Civic's PCM winds up while the car still stands, and the turbo and the torque converter deliver it all at once: with
 # the full wire a 2.0 m/s2 plan got 3.0 one second after the first motion, then 1.3 (9 launches). PCM_SPEED makes no
 # difference to that, and more gas before the car rolls only delays the surge (3 launches with 108, then 198: 2.5-2.8).
-# So these cars get (PCM_GAS, plan it is for) at most, more uphill, until the car rolls. Fitted on those 12 launches.
-NIDEC_LAUNCH_GAS_TOP = {CAR.HONDA_CIVIC: (150.0, 2.0)}
+# So these cars get a burst that starts the engine pulling, a dip before the PCM has wound up, and the rest after it:
+# ((PCM_GAS, until s after the brake release), ...) for a plan of NIDEC_LAUNCH_GAS_ACCEL, less for a gentler one, more
+# uphill, until the car rolls. On a model fitted to those 12 launches it is quicker than any constant gas with that peak.
+NIDEC_LAUNCH_GAS_TOP = {CAR.HONDA_CIVIC: ((198.0, 0.6), (120.0, 1.3), (198.0, float("inf")))}
+NIDEC_LAUNCH_GAS_ACCEL = 2.0  # m/s2
+NIDEC_LAUNCH_BURST_LOOKAHEAD_S = 2.0
 NIDEC_LAUNCH_GAS_PER_HILL = 30.0  # PCM_GAS per m/s2 of grade: gentle starts uphill as quick as before (3 to 15%)
 NIDEC_LAUNCH_ROLL_BP = [3., 5.]  # m/s, from the launch gas to as much as the plan wants
 
@@ -440,6 +444,7 @@ class NidecLongController:
     self.launch_recovery_ticks = 0  # 2 s after a launch window: the car is still answering it
     self.launch_gas_top = NIDEC_LAUNCH_GAS_TOP.get(CP.carFingerprint)
     self.follows_accel = NIDEC_FOLLOWS_ACCEL.get(CP.carFingerprint)
+    self.launch_gas_ticks = 0  # since the brake release, for launch_gas_top
     self.launch_rolling_off = False  # from the launch until the car rolls, for cars with a launch_gas_top
 
     # gas-channel recovery window: opened at driver-gas override release, launch window exit, openpilot
@@ -530,8 +535,11 @@ class NidecLongController:
     gas_max = float(self.params.NIDEC_GAS_MAX)
     if self.launch_gas_top is None:
       return nidec_launch_gas(accel, self.gas_launch, gas_max)
-    top, top_accel = self.launch_gas_top
-    gas = nidec_launch_gas(accel, self.gas_launch, top, top_accel) + NIDEC_LAUNCH_GAS_PER_HILL * max(hill_brake, 0.0)
+    top = next(gas for gas, until in self.launch_gas_top if self.launch_gas_ticks * DT_CTRL < until)
+    if self.launch_gas_ticks * DT_CTRL < self.launch_gas_top[0][1] and self.plan_accels is not None:
+      # the plan starts near zero: the burst is for what it grows to
+      accel = max(accel, float(np.max(np.interp(np.linspace(0.0, NIDEC_LAUNCH_BURST_LOOKAHEAD_S, 9), PLAN_T_IDXS, self.plan_accels))))
+    gas = nidec_launch_gas(accel, self.gas_launch, top, NIDEC_LAUNCH_GAS_ACCEL) + NIDEC_LAUNCH_GAS_PER_HILL * max(hill_brake, 0.0)
     return min(gas + self._launch_stuck() * gas_max, gas_max)
 
   def _launch_stuck(self):
@@ -850,6 +858,9 @@ class NidecLongController:
       self.launch_rolling_off = self.launch_gas_top is not None
     elif not CC.longActive or CS.out.gasPressed or self.apply_brake_last > 0 or CS.out.vEgo >= NIDEC_LAUNCH_ROLL_BP[1]:
       self.launch_rolling_off = False
+    # not launch_ticks: those stop with the launch window, a downhill start leaves it before the pattern is over
+    waiting = self.launch_active and self.launch_ticks == 0
+    self.launch_gas_ticks = 0 if waiting or self.apply_brake_last > 0 else self.launch_gas_ticks + 1
     self.gas_recovery_ticks = max(self.gas_recovery_ticks - 1, 0)
     self.tap_hold_ticks = max(self.tap_hold_ticks - 1, 0)
     self.launch_recovery_ticks = max(self.launch_recovery_ticks - 1, 0)
