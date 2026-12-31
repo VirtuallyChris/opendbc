@@ -3,12 +3,14 @@ import math
 import unittest
 from collections import defaultdict
 from typing import Any
+from unittest.mock import patch
 
 from opendbc.car import DT_CTRL, structs
 from opendbc.car.honda.interface import CarInterface
-from opendbc.car.honda.nidec_long import LEARNED_VERSION, NIDEC_BRAKE_EASE_SHARE, NIDEC_BREAK_WAIT_TICKS, NIDEC_GAS_BANDS, \
-                                            NIDEC_GAS_PID_REF_DELAY_S, NIDEC_LAUNCH_KICK_TICKS, NIDEC_PID_POS_LIMIT, NIDEC_SPEED_BANDS, \
-                                            NIDEC_TAP_HOLD_TICKS, LearnedStore, NidecLongController
+from opendbc.car.honda.nidec_long import LEARNED_VERSION, LEARNED_WRONG_IN_V1, NIDEC_AVERAGE_FACTOR_MIN, NIDEC_BRAKE_EASE_SHARE, \
+                                            NIDEC_BREAK_WAIT_TICKS, NIDEC_GAS_BANDS, NIDEC_GAS_PID_REF_DELAY_S, NIDEC_LAUNCH_KICK_TICKS, NIDEC_LAUNCH_ROLL_BP, \
+                                            NIDEC_PID_POS_LIMIT, NIDEC_SPEED_BANDS, \
+                                            NIDEC_TAP_HOLD_TICKS, LearnedStore, NidecLongController, migrate
 from opendbc.car.honda.nidec_long_helpers import NIDEC_BRAKE_ACCEL_SCALE, NIDEC_BRAKE_BANDS, NIDEC_REOPEN_LEAD, NIDEC_REOPEN_S, NidecReopen, \
                                                     NidecTapRelease, nidec_throttle_needed
 from opendbc.car.honda.values import CAR, CarControllerParams
@@ -78,6 +80,12 @@ STOP_AND_GO = [
 
 
 class TestNidecLong(unittest.TestCase):
+  def setUp(self):
+    # what one test learns must not be stored for the next one
+    patcher = patch("opendbc.car.honda.nidec_long.Params", None)
+    patcher.start()
+    self.addCleanup(patcher.stop)
+
   def test_wire_stays_in_range_and_never_gas_with_brake(self):
     for frame, _, _, pcm_speed, pcm_gas, brake_cmd in drive(make_controller(), STOP_AND_GO):
       assert math.isfinite(pcm_speed) and 0.0 <= pcm_speed <= 100.0
@@ -409,7 +417,7 @@ class TestNidecLong(unittest.TestCase):
       CS.out.vEgo = CS.out.vEgoRaw = v
       gas.append(controller.update(CC, CS, i, i % 2 == 0)[1])
     assert controller.launch_active
-    assert min(gas) == CarControllerParams.NIDEC_GAS_MAX
+    assert min(gas) == max(gas) > 120
 
   @staticmethod
   def launch(accel, speeds, plan=None, a_ego=0.0):
@@ -466,6 +474,73 @@ class TestNidecLong(unittest.TestCase):
     assert hard[-1][0] < 0.8 * asked[-1][0]
     assert hard[-1][0] > 0.0
 
+  def launch_gas(self, car, speeds, accel=2.0, pitch=0.0):
+    CP = CarInterface.get_non_essential_params(car)
+    controller = NidecLongController(CP, CarControllerParams(CP))
+    CS = FakeCS()
+    gas = []
+    for i, v in enumerate([0.0] * 50 + speeds):
+      CC = structs.CarControl.new_message()
+      CC.enabled = CC.longActive = True
+      CC.actuators.accel = accel if i >= 50 else -1.0
+      CC.actuators.longControlState = LongCtrlState.pid if i >= 50 else LongCtrlState.stopping
+      CC.orientationNED = [0.0, pitch, 0.0]
+      CS.out.vEgo = CS.out.vEgoRaw = v
+      CS.out.aEgo = accel if v > 0.1 else 0.0
+      gas.append(controller.update(CC, CS, i, i % 2 == 0)[1])
+    return gas[50:], controller
+
+  def test_the_civic_gets_full_gas_only_once_it_rolls(self):
+    speeds = [0.0] * 80 + [i * 0.02 for i in range(400)]
+    gas, controller = self.launch_gas(CAR.HONDA_CIVIC, speeds)
+    waiting = [g for g, v in zip(gas, speeds, strict=True) if v < NIDEC_LAUNCH_ROLL_BP[0]]
+    assert 140 <= max(waiting) <= 150
+    assert max(gas) == 198
+    assert not controller.launch_rolling_off
+    assert max(b - a for a, b in zip(gas[60:], gas[61:], strict=False)) <= 7  # no step where it lets go
+    # other cars keep what they had
+    assert max(g for g, v in zip(self.launch_gas(CAR.HONDA_PILOT, speeds)[0], speeds, strict=True) if v < 1.0) == 198
+
+  def test_the_civic_gets_more_launch_gas_uphill_or_when_stuck(self):
+    waiting = [0.0] * 100
+    assert self.launch_gas(CAR.HONDA_CIVIC, waiting, pitch=0.05)[0][-1] > self.launch_gas(CAR.HONDA_CIVIC, waiting)[0][-1] + 10
+    assert self.launch_gas(CAR.HONDA_CIVIC, waiting, pitch=-0.05)[0][-1] == self.launch_gas(CAR.HONDA_CIVIC, waiting)[0][-1]
+    assert self.launch_gas(CAR.HONDA_CIVIC, [0.0] * 280)[0][-1] == 198
+
+  def test_the_launch_limit_ends_with_the_brake_or_the_driver(self):
+    controller = self.launch_gas(CAR.HONDA_CIVIC, [0.0] * 80 + [2.0] * 50)[1]
+    assert controller.launch_rolling_off
+    drive(controller, [(1.0, -2.0, LongCtrlState.pid)])
+    assert not controller.launch_rolling_off
+
+  def test_a_plan_the_car_can_not_follow_teaches_nothing(self):
+    def learn(accel, a_ego):
+      controller = make_controller()
+      CS = FakeCS()
+      CC = structs.CarControl.new_message()
+      CC.enabled = CC.longActive = True
+      CC.actuators.accel = accel
+      CC.actuators.longControlState = LongCtrlState.pid
+      CS.out.vEgo = CS.out.vEgoRaw = 12.0
+      CS.out.aEgo = a_ego
+      CS.car_gas = 40.0
+      for i in range(1500):
+        controller.update(CC, CS, i, i % 2 == 0)
+      return controller.learned_values()
+    before, beyond, within = make_controller().learned_values(), learn(2.0, 1.1), learn(0.5, 0.3)
+    for key in ("speed_factor", "speed_alpha", "gas_factor"):
+      assert beyond[key] == before[key], key
+    assert beyond["wind_factor"] <= before["wind_factor"]
+    assert within["speed_alpha"]["25"] > before["speed_alpha"]["25"]
+    # a car that does more than it was asked to still teaches
+    assert learn(1.2, 2.0)["speed_factor"] != before["speed_factor"]
+
+  def test_the_gas_lead_stays_moderate(self):
+    controller = make_controller()
+    controller.average_factor = 0.02
+    drive(controller, STOP_AND_GO)
+    assert controller.average_factor >= NIDEC_AVERAGE_FACTOR_MIN
+
   def test_full_controller_engaged_outputs_are_capnp_types(self):
     # actuatorsOutput is a capnp builder: numpy floats from the controller crash card on the first engaged frame
     CP = CarInterface.get_non_essential_params(CAR.HONDA_CIVIC)
@@ -496,6 +571,15 @@ class TestNidecLong(unittest.TestCase):
     # another version, or nothing stored, starts from the defaults
     store.data = {}
     assert store.get("sat_accel", 0.9) == 0.9
+    # version 1 starts over with what it could learn wrong and keeps the rest
+    old = {**json.loads(json.dumps(learned)), "version": 1}
+    new = migrate(old)
+    assert new["version"] == LEARNED_VERSION
+    assert set(old) - set(new) == set(LEARNED_WRONG_IN_V1)
+    assert new["brake_gain"] == old["brake_gain"]
+    assert migrate(new) == new
+    for junk in (None, [], "x", {}, {"version": 99}):
+      assert migrate(junk) == {}
     # NaN and infinity get through JSON
     store.data = {"version": LEARNED_VERSION, **json.loads('{"sat_accel": NaN}')}
     for bad in (math.nan, math.inf, -math.inf, None, "1"):

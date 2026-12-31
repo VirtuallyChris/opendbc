@@ -50,7 +50,10 @@ except ImportError:
 LongCtrlState = structs.CarControl.Actuators.LongControlState
 
 LEARNED_PARAM = "HondaNidecLongLearned"
-LEARNED_VERSION = 1
+LEARNED_VERSION = 2
+# Version 1 could learn these from a launch surge and from plans the car can't follow (see NIDEC_SAT_ACCEL_MIN and the
+# ceiling learner): start over with them, once, and keep the rest
+LEARNED_WRONG_IN_V1 = ("average_factor", "wind_factor", "sat_accel", "speed_factor", "speed_alpha")
 SAVE_PERIOD_FRAMES = 6000  # 60 s
 
 # Multi-band gas/speed channels: piecewise-linear interpolation across these nodes (m/s). The gas channel
@@ -90,6 +93,13 @@ NIDEC_SPEED_ALPHA_MAX = 1.5
 # channel, so a lower value is a collapsed learner, not a measurement
 NIDEC_SAT_ACCEL_DEFAULT = 0.9
 NIDEC_SAT_ACCEL_MIN = 0.3
+# (m/s, m/s2): plans up to here the Civic follows. With the full wire and a lead past 6 m/s it held 1.26 at 3-8 m/s, 1.15 at
+# 8-13 and 0.92 at 13-20, and a plan of 1.0 got 0.87 on average (26 min of real driving). A shortfall against a plan above
+# this says nothing about the gains, so the learners sit it out.
+NIDEC_FOLLOWS_ACCEL = {CAR.HONDA_CIVIC: ([11., 17.], [1.0, 0.8])}
+# The gas is led by 1/average_factor. The Civic's pedal follows slowly enough to teach 0.03, and a lead of 1/0.03 threw the
+# command between nothing and everything with a steady plan (35% of the time instead of 3%), which the car doesn't follow
+NIDEC_AVERAGE_FACTOR_MIN = 0.25
 # knee bounds, m/s of lead: below DV_SAT_MIN the servo is never treated as saturated (stock launches
 # with a 2.8 m/s lead); beyond DV_SAT_MAX surplus lead provably does nothing and is bled
 NIDEC_DV_SAT_MIN = 2.5
@@ -150,6 +160,13 @@ NIDEC_LAUNCH_BLIND_TICKS = 30  # after the first motion aEgo is the speed filter
 NIDEC_LAUNCH_LEARN = 0.2  # scale change per launch for each m/s2 of error
 NIDEC_LAUNCH_SCALE_MIN = 0.5
 NIDEC_LAUNCH_SCALE_MAX = 2.0
+# The Civic's PCM winds up while the car still stands, and the turbo and the torque converter deliver it all at once: with
+# the full wire a 2.0 m/s2 plan got 3.0 one second after the first motion, then 1.3 (9 launches). PCM_SPEED makes no
+# difference to that, and more gas before the car rolls only delays the surge (3 launches with 108, then 198: 2.5-2.8).
+# So these cars get (PCM_GAS, plan it is for) at most, more uphill, until the car rolls. Fitted on those 12 launches.
+NIDEC_LAUNCH_GAS_TOP = {CAR.HONDA_CIVIC: (150.0, 2.0)}
+NIDEC_LAUNCH_GAS_PER_HILL = 30.0  # PCM_GAS per m/s2 of grade: gentle starts uphill as quick as before (3 to 15%)
+NIDEC_LAUNCH_ROLL_BP = [3., 5.]  # m/s, from the launch gas to as much as the plan wants
 
 # comma pedal (nidec_pedal.py): the car answers it twice as fast as the PCM's cruise control, so the integral may do more
 FORWARD_GEARS = (structs.CarState.GearShifter.drive, structs.CarState.GearShifter.sport, structs.CarState.GearShifter.low)
@@ -261,6 +278,15 @@ def brake_pump_hysteresis(apply_brake, apply_brake_last, last_pump_ts, ts):
   return pump_on, last_pump_ts
 
 
+def migrate(data):
+  """Learned values as stored by any version, for this one."""
+  if not isinstance(data, dict):
+    return {}
+  if data.get("version") == 1:
+    return {**{k: v for k, v in data.items() if k not in LEARNED_WRONG_IN_V1}, "version": LEARNED_VERSION}
+  return data if data.get("version") == LEARNED_VERSION else {}
+
+
 class LearnedStore:
   """All learned values in one JSON param, loaded at start and saved in the background."""
   def __init__(self):
@@ -272,7 +298,7 @@ class LearnedStore:
         data = self._params.get(LEARNED_PARAM)
       except Exception:
         self._params, data = None, None
-    self.data = data if isinstance(data, dict) and data.get("version") == LEARNED_VERSION else {}
+    self.data = migrate(data)
 
   @staticmethod
   def _usable(value) -> TypeGuard[float]:
@@ -367,7 +393,7 @@ class NidecLongController:
 
     # PCM_GAS feedforward: a model of the PCM's one-pole smoothing of our commands
     self.prior_gas_average = 0.0
-    self.average_factor = max(0.02, get("average_factor", DEFAULTS["average_factor"]))
+    self.average_factor = max(NIDEC_AVERAGE_FACTOR_MIN, get("average_factor", DEFAULTS["average_factor"]))
     self.average_factor_sens = 0.0  # d(prior_gas_average)/d(average_factor)
     self.car_gas_per_pcm_gas = get("car_gas_scale", DEFAULTS["car_gas_scale"])
     self.creep_factor = get("creep_factor", DEFAULTS["creep_factor"])
@@ -412,6 +438,9 @@ class NidecLongController:
     self.launch_err_n = 0
     self.launch_ceiling_ticks = 0
     self.launch_recovery_ticks = 0  # 2 s after a launch window: the car is still answering it
+    self.launch_gas_top = NIDEC_LAUNCH_GAS_TOP.get(CP.carFingerprint)
+    self.follows_accel = NIDEC_FOLLOWS_ACCEL.get(CP.carFingerprint)
+    self.launch_rolling_off = False  # from the launch until the car rolls, for cars with a launch_gas_top
 
     # gas-channel recovery window: opened at driver-gas override release, launch window exit, openpilot
     # brake release and engage while rolling. The wire restarts from a dead state there (the gas+brake
@@ -490,10 +519,27 @@ class NidecLongController:
     since_release = self.launch_ticks - self.launch_release_tick
     if since_release < NIDEC_LAUNCH_KICK_TICKS:
       lead *= NIDEC_LAUNCH_KICK
-    if self.launch_move_tick < 0:
-      stuck = float(np.clip((since_release - NIDEC_BREAK_WAIT_TICKS) / NIDEC_BREAK_RAMP_TICKS, 0.0, 1.0))
-      lead += stuck * max(self.dv_break - lead, 0.0)
-    return lead
+    return lead + self._launch_stuck() * max(self.dv_break - lead, 0.0)
+
+  def _too_much_to_learn_from(self, accel, a_ego, v_ego):
+    """Whether the car falls short of accel (m/s2) because it can't do that much."""
+    return self.follows_accel is not None and accel > a_ego and accel > float(np.interp(v_ego, *self.follows_accel))
+
+  def _launch_gas(self, accel, hill_brake):
+    """PCM_GAS for the launch."""
+    gas_max = float(self.params.NIDEC_GAS_MAX)
+    if self.launch_gas_top is None:
+      return nidec_launch_gas(accel, self.gas_launch, gas_max)
+    top, top_accel = self.launch_gas_top
+    gas = nidec_launch_gas(accel, self.gas_launch, top, top_accel) + NIDEC_LAUNCH_GAS_PER_HILL * max(hill_brake, 0.0)
+    return min(gas + self._launch_stuck() * gas_max, gas_max)
+
+  def _launch_stuck(self):
+    """0 to 1 for a car that still stands well after the brake release."""
+    if self.launch_release_tick < 0 or self.launch_move_tick >= 0:
+      return 0.0
+    since_release = self.launch_ticks - self.launch_release_tick
+    return float(np.clip((since_release - NIDEC_BREAK_WAIT_TICKS) / NIDEC_BREAK_RAMP_TICKS, 0.0, 1.0))
 
   def _launch_measurable(self):
     return self.launch_move_tick >= 0 and self.launch_ticks - self.launch_move_tick > NIDEC_LAUNCH_BLIND_TICKS
@@ -582,7 +628,7 @@ class NidecLongController:
 
         gas_error = self.accel - CS.out.aEgo
         wind_adjust = 1 + self.wind_brake(CS.out.vEgo) / 1000
-        if self.pedal is None and not set_speed_governed:
+        if self.pedal is None and not set_speed_governed and not self._too_much_to_learn_from(self.accel, CS.out.aEgo, CS.out.vEgo):
           self.windfactor = np.clip(self.windfactor * (wind_adjust if (gas_error > 0) else 1.0 / wind_adjust), 0.1, 3.0)
         gas_pedal_force = self.accel
         if gas_pedal_force <= 0.0:  # don't reduce windfactor while braking, allow increases
@@ -710,14 +756,19 @@ class NidecLongController:
       # gas seed: the learned launch gas at once (stock jumps to 104-114 in one frame), more for a
       # strong plan. The gas+brake guard keeps the wire at 0 while the brake is still on. Wheel speeds have
       # no sign: a car that rolled back on a hill reads zero again on its way forward, and must keep its gas.
-      launch_seed = nidec_launch_gas(accel_req + self.gas_lookahead, self.gas_launch, self.params.NIDEC_GAS_MAX)
+      launch_seed = self._launch_gas(accel_req + self.gas_lookahead, hill_brake)
       self.new_accel = int(min(launch_seed, self.params.NIDEC_GAS_MAX))
+    elif self.launch_rolling_off:
+      roll = float(np.interp(CS.out.vEgo, NIDEC_LAUNCH_ROLL_BP, [0., 1.]))
+      launch_gas = self._launch_gas(accel_req + self.gas_lookahead, hill_brake)
+      self.new_accel = int(min(self.new_accel, launch_gas + roll * (self.params.NIDEC_GAS_MAX - launch_gas)))
     self.average_factor_sens = (self.new_accel - self.prior_gas_average) + (1 - effective_average_factor) * self.average_factor_sens
     self.prior_gas_average = self.prior_gas_average * (1 - effective_average_factor) + (self.new_accel * effective_average_factor)
 
     # gas learners, only where the wire is between its rails (a pinned wire can't show what more gas does)
     if (0 < self.new_accel < self.params.NIDEC_GAS_MAX) and (not CS.out.gasPressed) and \
-       (self.apply_brake_last == 0) and (not self.launch_active) and (self.gas_recovery_ticks == 0):
+       (self.apply_brake_last == 0) and (not self.launch_active) and (self.gas_recovery_ticks == 0) and \
+       (not self._too_much_to_learn_from(self.accel, CS.out.aEgo, CS.out.vEgo)):
       gasfactor_error = self.accel - CS.out.aEgo
       gf_growth = 0.0001 * gasfactor_error * gas_accel
       for band, w in gas_w.items():
@@ -795,6 +846,10 @@ class NidecLongController:
           self.gas_recovery_ticks = GAS_RECOVERY_TICKS
           self.launch_recovery_ticks = GAS_RECOVERY_TICKS
 
+    if self.launch_active:
+      self.launch_rolling_off = self.launch_gas_top is not None
+    elif not CC.longActive or CS.out.gasPressed or self.apply_brake_last > 0 or CS.out.vEgo >= NIDEC_LAUNCH_ROLL_BP[1]:
+      self.launch_rolling_off = False
     self.gas_recovery_ticks = max(self.gas_recovery_ticks - 1, 0)
     self.tap_hold_ticks = max(self.tap_hold_ticks - 1, 0)
     self.launch_recovery_ticks = max(self.launch_recovery_ticks - 1, 0)
@@ -843,13 +898,15 @@ class NidecLongController:
       gas_measured = CS.car_gas / self.car_gas_per_pcm_gas
       averagefactor_error = (gas_measured - self.prior_gas_average) / self.params.NIDEC_GAS_MAX
       averagefactor_step = 0.005 * averagefactor_error * self.average_factor_sens / self.params.NIDEC_GAS_MAX
-      # 0.0001/tick cap and 0.02 floor: faster swung rail to rail on real pedal noise
-      self.average_factor = float(np.clip(self.average_factor + np.clip(averagefactor_step, -0.0001, 0.0001), 0.02, 1.0))
+      # 0.0001/tick cap: faster swung rail to rail on real pedal noise
+      self.average_factor = float(np.clip(self.average_factor + np.clip(averagefactor_step, -0.0001, 0.0001), NIDEC_AVERAGE_FACTOR_MIN, 1.0))
 
     # ceiling learner: the car beating the estimate for a second raises it (fast); a deficit lowers it only
     # when the channel is provably maxed (wire pinned, lead past the knee floor, settled undershoot), 10x
     # slower unless the lead is past DV_SAT_MAX. Never near the set speed, where the PCM's governor answers.
-    if (self.a_ego_filt > self.sat_accel) and CC.longActive and (not self.launch_active):
+    # Never from a launch either: its surge taught the Civic a ceiling of 1.7 m/s2 where it holds 1.2, and every
+    # plan in between then wound the speed factors and alphas up to their limits.
+    if (self.a_ego_filt > self.sat_accel) and steady:
       self.sat_excess_frames += 1
     else:
       self.sat_excess_frames = 0
@@ -871,7 +928,8 @@ class NidecLongController:
 
     # speed factor and alpha, per band by hat weight; not in launch/recovery windows (gas-channel dead
     # time there is not servo response) nor near the set speed
-    if lag_learn_ok and steady and (CS.out.vEgo > 1e-5) and (not set_speed_governed):
+    if lag_learn_ok and steady and (CS.out.vEgo > 1e-5) and (not set_speed_governed) and \
+       (not self._too_much_to_learn_from(accel_lag, CS.out.aEgo, CS.out.vEgo)):
       if (speedfactor_error > 0) and (dv_lead > NIDEC_DV_SAT_MAX):
         # beyond DV_SAT_MAX surplus lead does nothing: bleed toward the clip instead of growing
         sf_growth = -min(0.0005 * (dv_lead - NIDEC_DV_SAT_MAX), 0.005)

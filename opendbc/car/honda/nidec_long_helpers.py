@@ -80,15 +80,15 @@ def nidec_plan_boost_trigger(plan_accel: float, plan_accel_rising: bool, apply_b
   return plan_accel > 0.0 or not standstill
 
 
-def nidec_launch_gas(accel: float, gas_launch: float, gas_max: float) -> float:
+def nidec_launch_gas(accel: float, gas_launch: float, gas_max: float, full_accel: float = NIDEC_LAUNCH_GAS_FULL_ACCEL) -> float:
   """PCM_GAS seed in the launch window.
 
   The learned seed is what a plan up to NIDEC_LAUNCH_TEMPLATE_ACCEL gets. A stronger plan gets
-  more, the full wire at NIDEC_LAUNCH_GAS_FULL_ACCEL: with the seed alone plans of 0.9-1.56 m/s2
+  more, gas_max at full_accel: with the seed alone plans of 0.9-1.56 m/s2
   were answered with 0.6-0.9 until the window closed (routes 279 t=936, 28c t=2131, 2b1 t=415), and
   the seed cannot learn its way up on an engine-off launch (no pedal evidence).
   """
-  return _interp(accel, NIDEC_LAUNCH_TEMPLATE_ACCEL, NIDEC_LAUNCH_GAS_FULL_ACCEL, gas_launch, max(gas_launch, gas_max))
+  return _interp(accel, NIDEC_LAUNCH_TEMPLATE_ACCEL, full_accel, gas_launch, max(gas_launch, gas_max))
 
 
 def nidec_speed_channel_pinned(dv_lead: float, dv_sat: float, dv_coast: float = NIDEC_DV_SAT_MIN) -> bool:
